@@ -1,0 +1,159 @@
+name: Build and release Rust executable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version without the leading v (for example, 1.2.3)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate version and tag
+        id: validate
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$ ]]; then
+            echo "::error::Version must be valid SemVer without a leading v."
+            exit 1
+          fi
+          tag="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists."
+            exit 1
+          fi
+          prerelease=false
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  publish:
+    needs: [prepare, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: unity-package-util.exe
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            executable: unity-package-util
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            executable: unity-package-util
+          - runner: macos-13
+            target: aarch64-apple-darwin
+            executable: unity-package-util
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build executable
+        env:
+          UNITY_PACKAGE_UTIL_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release --target "${{ matrix.target }}" -p unity-package-cli
+
+      - name: Verify executable
+        run: target/${{ matrix.target }}/release/${{ matrix.executable }} --version
+
+      - name: Assemble release
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          EXECUTABLE: ${{ matrix.executable }}
+        run: |
+          $publish = Join-Path "publish" $env:TARGET
+          New-Item -ItemType Directory -Force $publish | Out-Null
+          Copy-Item (Join-Path "target" "$env:TARGET/release/$env:EXECUTABLE") $publish
+          Copy-Item README.md, PLAN.md, LICENSE $publish
+          $archive = "UnityPackageUtil-Rust-$env:TAG-$env:TARGET.zip"
+          Compress-Archive -Path "$publish/*" -DestinationPath $archive -Force
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "$archive.sha256" "$hash  $archive"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: UnityPackageUtil-Rust-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          path: UnityPackageUtil-Rust-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.zip*
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: UnityPackageUtil-Rust-${{ needs.prepare.outputs.version }}-*
+          merge-multiple: true
+
+      - name: Create tag and release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          TARGET: ${{ github.sha }}
+        run: |
+          args=(release create "$TAG" release/* --repo "$GH_REPO" --target "$TARGET" --title "UnityPackageUtil Rust $VERSION" --generate-notes)
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

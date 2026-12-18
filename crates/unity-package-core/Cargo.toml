@@ -1,0 +1,12 @@
+[package]
+name = "unity-package-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
