@@ -53,6 +53,25 @@ spinners and bars are drawn to stderr while the existing command output remains
 on stdout. Add `--silent` before or after the subcommand to disable progress
 output (for example, `unity-package-util inspect --silent package.unitypackage`).
 
+### Shell completion
+
+Generate and load completion scripts with `unity-package-util completions
+<shell>`. Supported shells are `bash`, `elvish`, `fish`, `powershell`, and
+`zsh`. For example:
+
+```powershell
+unity-package-util completions powershell | Out-String | Invoke-Expression
+```
+
+```bash
+source <(unity-package-util completions bash)
+```
+
+Add the corresponding command to your shell profile to enable completion in
+future sessions. For Fish, redirect the generated script to
+`~/.config/fish/completions/unity-package-util.fish`. The generated scripts
+complete subcommands, options, option values, and filesystem arguments.
+
 The CLI intentionally uses Rust-native help and option spelling. Core workflows
 remain compatible with the original implementation:
 

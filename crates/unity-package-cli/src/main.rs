@@ -5,7 +5,8 @@ mod progress;
 
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 
 #[derive(Debug, Parser)]
 #[command(name = "unity-package-util")]
@@ -29,6 +30,14 @@ enum Command {
     Inspect(commands::InspectArgs),
     #[command(alias = "m")]
     Merge(commands::MergeArgs),
+    #[command(name = "completions", visible_alias = "completion")]
+    Completions(CompletionArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct CompletionArgs {
+    #[arg(value_enum)]
+    shell: Shell,
 }
 
 fn main() -> ExitCode {
@@ -39,6 +48,10 @@ fn main() -> ExitCode {
         Command::Extract(args) => commands::extract::run(args, &progress),
         Command::Inspect(args) => commands::inspect::run(args, &progress),
         Command::Merge(args) => commands::merge::run(args, &progress),
+        Command::Completions(args) => {
+            generate_completion(args.shell, &mut std::io::stdout().lock());
+            Ok(())
+        }
     };
     progress.finish_and_clear();
     match result {
@@ -50,9 +63,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn generate_completion(shell: Shell, writer: &mut dyn std::io::Write) {
+    generate(shell, &mut Cli::command(), "unity-package-util", writer);
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use clap_complete::Shell;
 
     use super::{Cli, Command};
 
@@ -76,5 +94,15 @@ mod tests {
             panic!("expected pack command");
         };
         assert!(args.include_directory_guid);
+    }
+
+    #[test]
+    fn completion_can_generate_powershell_script() {
+        let mut output = Vec::new();
+        super::generate_completion(Shell::PowerShell, &mut output);
+        let script = String::from_utf8(output).unwrap();
+
+        assert!(script.contains("unity-package-util"));
+        assert!(script.contains("completions"));
     }
 }
