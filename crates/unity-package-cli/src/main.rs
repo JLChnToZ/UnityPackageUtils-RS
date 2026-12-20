@@ -54,7 +54,7 @@ fn main() -> ExitCode {
 mod tests {
     use clap::Parser;
 
-    use super::Cli;
+    use super::{Cli, Command};
 
     #[test]
     fn silent_is_available_after_subcommand() {
@@ -66,5 +66,15 @@ mod tests {
     fn misspelled_silent_alias_is_supported() {
         let cli = Cli::try_parse_from(["unity-package-util", "inspect", "--slient", "a"]).unwrap();
         assert!(cli.silent);
+    }
+
+    #[test]
+    fn pack_can_include_directory_guids() {
+        let cli = Cli::try_parse_from(["unity-package-util", "pack", "--include-directory-guid"])
+            .unwrap();
+        let Command::Pack(args) = cli.command else {
+            panic!("expected pack command");
+        };
+        assert!(args.include_directory_guid);
     }
 }

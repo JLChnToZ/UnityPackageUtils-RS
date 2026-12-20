@@ -55,6 +55,7 @@ pub fn run(mut args: PackArgs, progress: &Progress) -> Result<(), CommandError> 
             &mut assets,
             &mut by_path,
             &mut seen,
+            args.include_directory_guid,
             progress,
         )?;
     }
@@ -104,6 +105,7 @@ fn collect_source(
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
     seen: &mut HashSet<PathBuf>,
+    include_directory_guid: bool,
     progress: &Progress,
 ) -> Result<(), CommandError> {
     if !source.exists() {
@@ -113,7 +115,15 @@ fn collect_source(
         )));
     }
     collect_path(
-        source, root, filters, policy, assets, by_path, seen, progress,
+        source,
+        root,
+        filters,
+        policy,
+        assets,
+        by_path,
+        seen,
+        include_directory_guid,
+        progress,
     )
 }
 
@@ -126,6 +136,7 @@ fn collect_path(
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
     seen: &mut HashSet<PathBuf>,
+    include_directory_guid: bool,
     progress: &Progress,
 ) -> Result<(), CommandError> {
     progress.phase(format!("Scanning {}", path.display()));
@@ -148,7 +159,9 @@ fn collect_path(
         {
             return Ok(());
         }
-        add_project_directory(path, root, filters, policy, assets, by_path, progress)?;
+        if include_directory_guid {
+            add_project_directory(path, root, filters, policy, assets, by_path, progress)?;
+        }
         for entry in fs::read_dir(path)? {
             collect_path(
                 &entry?.path(),
@@ -158,6 +171,7 @@ fn collect_path(
                 assets,
                 by_path,
                 seen,
+                include_directory_guid,
                 progress,
             )?;
         }
@@ -175,6 +189,10 @@ fn collect_path(
             package_assets.len(),
         );
         for asset in package_assets {
+            if asset.kind == AssetKind::Directory && !include_directory_guid {
+                progress.increment();
+                continue;
+            }
             add_asset(asset, filters, policy, assets, by_path, progress)?;
             progress.increment();
         }
@@ -328,4 +346,133 @@ fn read_icon(path: &Path, progress: &Progress) -> Result<Option<Vec<u8>>, Comman
         return Ok(None);
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+    use unity_package_core::{AssetKind, read_package_file};
+
+    use super::*;
+
+    #[test]
+    fn directory_guids_are_opt_in() {
+        let root = TempDir::new().unwrap();
+        let project = root.path().join("Project");
+        fs::create_dir_all(project.join("Assets/Example")).unwrap();
+        fs::create_dir_all(project.join("Packages")).unwrap();
+        fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+        fs::write(
+            project.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("Assets/Example.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nfolderAsset: yes\n",
+        )
+        .unwrap();
+        fs::write(project.join("Assets/Example/File.txt"), "contents\n").unwrap();
+        fs::write(
+            project.join("Assets/Example/File.txt.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n",
+        )
+        .unwrap();
+
+        let without_directories = root.path().join("without.unitypackage");
+        run(
+            pack_args(
+                project.join("Assets/Example"),
+                without_directories.clone(),
+                false,
+            ),
+            &Progress::new(true),
+        )
+        .unwrap();
+        assert!(
+            read_package_file(&without_directories, true)
+                .unwrap()
+                .iter()
+                .all(|asset| asset.kind != AssetKind::Directory)
+        );
+
+        let with_directories = root.path().join("with.unitypackage");
+        run(
+            pack_args(
+                project.join("Assets/Example"),
+                with_directories.clone(),
+                true,
+            ),
+            &Progress::new(true),
+        )
+        .unwrap();
+        assert_eq!(
+            read_package_file(&with_directories, true)
+                .unwrap()
+                .iter()
+                .filter(|asset| asset.kind == AssetKind::Directory)
+                .map(|asset| asset.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Assets/Example"]
+        );
+    }
+
+    #[test]
+    fn imported_package_directories_follow_the_option() {
+        let root = TempDir::new().unwrap();
+        let project = root.path().join("Project");
+        fs::create_dir_all(project.join("Assets")).unwrap();
+        fs::create_dir_all(project.join("Packages")).unwrap();
+        fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+        fs::write(
+            project.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        let source = root.path().join("source.unitypackage");
+        let assets = vec![
+            PackageAsset {
+                guid: "11111111111111111111111111111111".parse().unwrap(),
+                path: "Assets/Example".to_owned(),
+                meta: b"fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nfolderAsset: yes\n"
+                    .to_vec(),
+                content: Some(Vec::new()),
+                kind: AssetKind::Directory,
+            },
+            PackageAsset {
+                guid: "22222222222222222222222222222222".parse().unwrap(),
+                path: "Assets/Example/File.txt".to_owned(),
+                meta: b"fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n"
+                    .to_vec(),
+                content: Some(b"contents\n".to_vec()),
+                kind: AssetKind::File,
+            },
+        ];
+        unity_package_core::write_package(fs::File::create(&source).unwrap(), &assets, 5).unwrap();
+
+        let output = root.path().join("output.unitypackage");
+        run(
+            pack_args(source, output.clone(), false),
+            &Progress::new(true),
+        )
+        .unwrap();
+
+        assert_eq!(read_package_file(&output, true).unwrap().len(), 1);
+    }
+
+    fn pack_args(source: PathBuf, output: PathBuf, include_directory_guid: bool) -> PackArgs {
+        PackArgs {
+            sources: vec![source],
+            output: Some(output),
+            dry_run: false,
+            filters: Vec::new(),
+            replace: true,
+            keep: false,
+            icon: None,
+            compression_level: 5,
+            include_directory_guid,
+        }
+    }
 }

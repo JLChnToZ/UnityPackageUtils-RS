@@ -595,6 +595,7 @@ dependencies = [
  "clap",
  "globset",
  "indicatif",
+ "tempfile",
  "thiserror",
  "unity-package-core",
  "unity-package-merge",
@@ -605,6 +606,7 @@ name = "unity-package-core"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "sha2",
  "tar",
  "thiserror",
 ]

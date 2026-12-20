@@ -11,7 +11,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use thiserror::Error;
-use unity_package_core::{Guid, ProjectScanProgress};
+use unity_package_core::{Guid, PathRelocator, ProjectScanProgress, is_package_cache_path};
 
 pub use conflict::{ConflictResolver, MergeChoice, MergePolicy};
 pub use text::{TextConflict, TextMergeResult};
@@ -179,6 +179,10 @@ pub fn merge_with_resolver_and_progress(
         .flat_map(Inventory::guids)
         .copied()
         .collect::<HashSet<_>>();
+    let relocator = PathRelocator::new(
+        old.directories().chain(new.directories()),
+        local.directories(),
+    );
     let total = guids.len();
     progress(MergeProgress::Planning {
         completed: 0,
@@ -192,6 +196,7 @@ pub fn merge_with_resolver_and_progress(
             new.get(guid),
             local.get(guid),
             &local,
+            &relocator,
             yaml.as_ref(),
             resolver,
             session.path(),
@@ -225,6 +230,7 @@ fn plan_asset(
     new: Option<&InventoryAsset>,
     local: Option<&InventoryAsset>,
     local_inventory: &Inventory,
+    relocator: &PathRelocator,
     yaml: Option<&yaml::UnityYamlMergeRunner>,
     resolver: &mut dyn ConflictResolver,
     session: &Path,
@@ -232,6 +238,34 @@ fn plan_asset(
     summary: &mut MergeSummary,
     progress: &mut dyn FnMut(MergeProgress),
 ) -> Result<(), MergeError> {
+    let relocated_new_path = new
+        .map(|asset| {
+            relocator
+                .relocate(
+                    &asset.path,
+                    if asset.is_directory() {
+                        unity_package_core::AssetKind::Directory
+                    } else {
+                        unity_package_core::AssetKind::File
+                    },
+                )
+                .map_err(MergeError::from)
+        })
+        .transpose()?;
+    if old.is_none() && new.is_none() {
+        return Ok(());
+    }
+    if old.is_some_and(|asset| is_package_cache_path(&asset.path))
+        || new.is_some_and(|asset| is_package_cache_path(&asset.path))
+        || local.is_some_and(|asset| is_package_cache_path(&asset.path))
+        || relocated_new_path
+            .as_deref()
+            .is_some_and(is_package_cache_path)
+    {
+        return Err(MergeError::InvalidArguments(
+            "Library/PackageCache is managed by Unity and cannot be modified by merge".to_owned(),
+        ));
+    }
     let identity = format!(
         "{guid} ({})",
         new.or(old)
@@ -239,9 +273,6 @@ fn plan_asset(
             .map(|asset| asset.path.as_str())
             .unwrap_or("unknown")
     );
-    if old.is_none() && new.is_none() {
-        return Ok(());
-    }
     if let Some(local) = local
         && local.is_directory()
     {
@@ -251,13 +282,16 @@ fn plan_asset(
                 .push(format!("preserved destination folder {}", local.path));
             return Ok(());
         }
-        let new = new.expect("checked above");
-        if !local.path.eq_ignore_ascii_case(&new.path)
+        let new_asset = new.expect("checked above");
+        let new_path = relocated_new_path
+            .as_deref()
+            .expect("new assets have a relocated path");
+        if !local.path.eq_ignore_ascii_case(new_path)
             && (old.is_none()
                 || !old
                     .expect("checked above")
                     .path
-                    .eq_ignore_ascii_case(&new.path))
+                    .eq_ignore_ascii_case(&new_asset.path))
         {
             return Err(MergeError::Conflict(format!(
                 "{identity}: upstream folder moves require manual resolution to protect local files"
@@ -337,7 +371,9 @@ fn plan_asset(
 
     let target_path = merge_path(
         old.map(|asset| asset.path.as_str()),
-        &new_asset.path,
+        relocated_new_path
+            .as_deref()
+            .expect("new assets have a relocated path"),
         local.map(|asset| asset.path.as_str()),
         &identity,
         resolver,
@@ -370,7 +406,11 @@ fn plan_asset(
             local.and_then(|asset| asset.content.as_bytes()),
             new_asset.content.as_bytes().expect("file content"),
             &format!("{identity} content"),
-            is_unity_yaml_path(&new_asset.path),
+            is_unity_yaml_path(
+                relocated_new_path
+                    .as_deref()
+                    .expect("new assets have a relocated path"),
+            ),
             yaml,
             resolver,
             session,
@@ -791,6 +831,192 @@ mod tests {
             fs::read_to_string(destination.join("Assets/Example/local.txt")).unwrap(),
             "local\n"
         );
+    }
+
+    #[test]
+    fn routes_new_children_to_a_locally_moved_folder() {
+        let fixture = Fixture::new();
+        let folder_meta = format!("fileFormatVersion: 2\nguid: {THING}\nfolderAsset: yes\n");
+        let old = fixture.package_assets(
+            "old-moved-folder",
+            vec![
+                PackageAsset {
+                    guid: THING.parse().unwrap(),
+                    path: "Assets/Original".to_owned(),
+                    meta: folder_meta.as_bytes().to_vec(),
+                    content: Some(Vec::new()),
+                    kind: AssetKind::Directory,
+                },
+                PackageAsset {
+                    guid: KEEP.parse().unwrap(),
+                    path: "Assets/Original/Existing.txt".to_owned(),
+                    meta: format!("fileFormatVersion: 2\nguid: {KEEP}\n").into_bytes(),
+                    content: Some(b"old\n".to_vec()),
+                    kind: AssetKind::File,
+                },
+            ],
+        );
+        let new = fixture.package_assets(
+            "new-moved-folder",
+            vec![
+                PackageAsset {
+                    guid: THING.parse().unwrap(),
+                    path: "Assets/Original".to_owned(),
+                    meta: folder_meta.as_bytes().to_vec(),
+                    content: Some(Vec::new()),
+                    kind: AssetKind::Directory,
+                },
+                PackageAsset {
+                    guid: KEEP.parse().unwrap(),
+                    path: "Assets/Original/Existing.txt".to_owned(),
+                    meta: format!("fileFormatVersion: 2\nguid: {KEEP}\n").into_bytes(),
+                    content: Some(b"updated\n".to_vec()),
+                    kind: AssetKind::File,
+                },
+                PackageAsset {
+                    guid: "33333333333333333333333333333333".parse().unwrap(),
+                    path: "Assets/Original/New.txt".to_owned(),
+                    meta: b"fileFormatVersion: 2\nguid: 33333333333333333333333333333333\n"
+                        .to_vec(),
+                    content: Some(b"new\n".to_vec()),
+                    kind: AssetKind::File,
+                },
+            ],
+        );
+        let destination = fixture.project(
+            "moved-folder-destination",
+            &asset_map(&[("Assets/Moved/Existing.txt", KEEP, "old\n")]),
+        );
+        fs::create_dir_all(destination.join("Assets/Moved")).unwrap();
+        fs::write(
+            destination.join("Assets/Moved.meta"),
+            folder_meta.as_bytes(),
+        )
+        .unwrap();
+
+        merge(&old, &new, &destination, false, MergePolicy::Ask).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("Assets/Moved/Existing.txt")).unwrap(),
+            "updated\n"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("Assets/Moved/New.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(!destination.join("Assets/Original").exists());
+    }
+
+    #[test]
+    fn directory_name_wins_when_a_moved_guid_also_exists() {
+        let fixture = Fixture::new();
+        let package_folder = format!("fileFormatVersion: 2\nguid: {THING}\nfolderAsset: yes\n");
+        let other_folder =
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nfolderAsset: yes\n";
+        let old = fixture.package_assets(
+            "old-name-priority",
+            vec![PackageAsset {
+                guid: THING.parse().unwrap(),
+                path: "Assets/Example".to_owned(),
+                meta: package_folder.as_bytes().to_vec(),
+                content: Some(Vec::new()),
+                kind: AssetKind::Directory,
+            }],
+        );
+        let new = fixture.package_assets(
+            "new-name-priority",
+            vec![
+                PackageAsset {
+                    guid: THING.parse().unwrap(),
+                    path: "Assets/Example".to_owned(),
+                    meta: package_folder.as_bytes().to_vec(),
+                    content: Some(Vec::new()),
+                    kind: AssetKind::Directory,
+                },
+                PackageAsset {
+                    guid: KEEP.parse().unwrap(),
+                    path: "Assets/Example/New.txt".to_owned(),
+                    meta: format!("fileFormatVersion: 2\nguid: {KEEP}\n").into_bytes(),
+                    content: Some(b"new\n".to_vec()),
+                    kind: AssetKind::File,
+                },
+            ],
+        );
+        let destination = fixture.project("name-priority-destination", &asset_map(&[]));
+        for (path, metadata) in [
+            ("Assets/Example", other_folder.as_bytes()),
+            ("Assets/Moved", package_folder.as_bytes()),
+        ] {
+            fs::create_dir_all(destination.join(path)).unwrap();
+            fs::write(
+                format!("{}.meta", destination.join(path).display()),
+                metadata,
+            )
+            .unwrap();
+        }
+
+        merge(&old, &new, &destination, false, MergePolicy::Ask).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("Assets/Example/New.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(!destination.join("Assets/Moved/New.txt").exists());
+    }
+
+    #[test]
+    fn rejects_merge_operations_in_package_cache() {
+        let fixture = Fixture::new();
+        let old = asset_map(&[("Library/PackageCache/example/File.txt", THING, "old\n")]);
+        let new = asset_map(&[("Library/PackageCache/example/File.txt", THING, "new\n")]);
+        let old = fixture.package("old-cache", &old);
+        let new = fixture.package("new-cache", &new);
+        let destination = fixture.project(
+            "cache-destination",
+            &asset_map(&[("Library/PackageCache/example/File.txt", THING, "old\n")]),
+        );
+
+        assert!(matches!(
+            merge(&old, &new, &destination, false, MergePolicy::KeepUpstream),
+            Err(MergeError::InvalidArguments(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(destination.join("Library/PackageCache/example/File.txt")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[test]
+    fn ignores_unrelated_local_package_cache_assets() {
+        let fixture = Fixture::new();
+        let old = asset_map(&[("Assets/Thing.txt", THING, "old\n")]);
+        let new = asset_map(&[("Assets/Thing.txt", THING, "new\n")]);
+        let old_package = fixture.package("old-with-unrelated-cache", &old);
+        let new_package = fixture.package("new-with-unrelated-cache", &new);
+        let destination = fixture.project("unrelated-cache-destination", &old);
+        let cache_path = destination.join("Library/PackageCache/example/Managed.txt");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, "managed\n").unwrap();
+        fs::write(
+            format!("{}.meta", cache_path.display()),
+            format!("fileFormatVersion: 2\nguid: {KEEP}\n"),
+        )
+        .unwrap();
+
+        merge(
+            &old_package,
+            &new_package,
+            &destination,
+            false,
+            MergePolicy::KeepUpstream,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("Assets/Thing.txt")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(fs::read_to_string(cache_path).unwrap(), "managed\n");
     }
 
     #[test]

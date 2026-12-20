@@ -20,9 +20,14 @@ pub struct PackArgs {
     pub icon: Option<PathBuf>,
     #[arg(short = 'l', long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=9))]
     pub compression_level: u32,
+    #[arg(long)]
+    pub include_directory_guid: bool,
 }
 
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Incompatible destination GUIDs are remapped in the incoming package and their textual references are updated. --keep skips the incoming collision; --replace preserves explicit overwrite behavior. Binary serialized references are not rewritten."
+)]
 pub struct ExtractArgs {
     #[arg(required = true)]
     pub packages: Vec<PathBuf>,

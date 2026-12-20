@@ -3,7 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use unity_package_core::{
-    AssetKind, Guid, ProjectScanProgress, read_package_file, read_project_with_scan_progress,
+    AssetKind, DirectoryIdentity, Guid, ProjectScanProgress, is_package_cache_path,
+    read_package_file, read_project_with_scan_progress,
 };
 
 use crate::MergeError;
@@ -129,6 +130,14 @@ impl Inventory {
         self.by_path
             .get(&path.to_ascii_lowercase())
             .and_then(|guid| self.by_guid.get(guid))
+    }
+
+    pub fn directories(&self) -> impl Iterator<Item = DirectoryIdentity> + '_ {
+        self.by_guid
+            .values()
+            .filter(|asset| asset.is_directory())
+            .filter(|asset| !is_package_cache_path(&asset.path))
+            .map(|asset| DirectoryIdentity::new(asset.guid, &asset.path))
     }
 }
 

@@ -17,3 +17,6 @@ indicatif.workspace = true
 thiserror.workspace = true
 unity-package-core = { path = "../unity-package-core" }
 unity-package-merge = { path = "../unity-package-merge" }
+
+[dev-dependencies]
+tempfile.workspace = true

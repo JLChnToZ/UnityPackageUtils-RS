@@ -42,7 +42,7 @@ resolved crate.
 ## Commands
 
 ```text
-unity-package-util pack [sources...] [--output PATH]
+unity-package-util pack [sources...] [--output PATH] [--include-directory-guid]
 unity-package-util inspect package.unitypackage [...]
 unity-package-util extract package.unitypackage [...] --output PATH
 unity-package-util merge old.unitypackage new.unitypackage [destination-project]
@@ -62,6 +62,7 @@ remain compatible with the original implementation:
 | Glob filtering | `--filter` (repeatable) |
 | Collision policy | `--replace`, `--keep` |
 | Package icon/compression | `--icon`, `--compression-level 0..9` |
+| Directory GUID records while packing | `--include-directory-guid` |
 | Duplicate GUID discovery | `--skip-guid-probing` |
 | Merge policy | `--keep-local`, `--keep-upstream` |
 | Unity YAML merge | `--unity-yaml-merge PATH` |
@@ -70,6 +71,58 @@ remain compatible with the original implementation:
 The familiar `pack` (`p`), `extract` (`e`/`unpack`), and `merge` (`m`) aliases remain
 available. The Unity package format, GUID-based merge semantics, conflict safety,
 dry-run guarantees, and exit categories are the compatibility contract.
+
+### Directory-aware extraction and merge
+
+Packing excludes directory assets by default, including directory records read
+from an input `.unitypackage`. Pass `--include-directory-guid` to include
+directories that have valid `.meta` GUIDs. File assets and their metadata are
+unaffected.
+
+When a package contains directory records, extract and merge use those directory
+GUIDs to follow folders moved within the destination project. Resolution happens
+at each directory depth:
+
+1. An existing directory at the expected name wins, even if a matching GUID
+   exists elsewhere.
+2. Otherwise, a unique destination directory with the ancestor's GUID is used.
+3. If neither match is available, the original package path is retained.
+
+This lets newly added children follow a locally moved folder even when the
+children themselves have never existed in the destination. Existing compatible
+asset GUIDs retain the normal duplicate and three-way merge policies. Packages
+without directory records continue to work with literal paths and asset-level
+GUID matching.
+
+`Library/PackageCache` is treated as Unity Package Manager-owned storage.
+It may be scanned for existing GUIDs, but extract and merge never write, replace,
+delete, or reroute content into it. Extraction skips package paths targeting that
+tree; merge rejects planned operations beneath it.
+
+### Extract GUID collisions
+
+Before writing, extract compares a package asset's identity with the destination
+object that owns the same GUID. The comparison uses folder/file kind, extension,
+Unity importer metadata, and available text-serialized class/script anchors.
+Compatible assets retain the existing moved-asset behavior.
+
+For an incompatible collision, the default and interactive modes warn and assign
+the incoming package asset a deterministic, unused GUID. The tool then updates
+the asset's `.meta` and complete 32-character GUID references across selected
+textual package metadata, YAML, and JSON-like content before extraction. Filtering
+and dry-run behavior are preserved.
+
+The explicit collision flags retain these meanings:
+
+- `--keep` skips the incompatible incoming object and preserves the destination
+  object.
+- `--replace` preserves the previous overwrite behavior and does not remap.
+- `--skip-guid-probing` disables destination collision discovery, so automatic
+  remapping is not available.
+
+Binary serialized assets are not byte-rewritten. When remapping occurs, extract
+warns for binary package content that cannot be safely inspected or updated, so
+binary references may still require repair in Unity.
 
 ## Exit codes
 
@@ -89,7 +142,9 @@ pwsh -File scripts/test-build-release.ps1
 
 The tests cover gzip/tar round trips, folder records, strict incomplete-entry
 handling, safe paths, GUID-based three-way merges, text conflicts, newline
-preservation, renames, deletions, dry runs, destination drift, and rollback.
+preservation, renames, deletions, moved-directory routing, name/GUID priority,
+package-wide text GUID remapping, binary warnings, collision policies, dry runs,
+destination drift, and rollback.
 
 ## Dependencies
 

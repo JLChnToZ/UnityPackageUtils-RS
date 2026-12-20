@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use unity_package_core::safe_destination_path;
+use unity_package_core::{is_package_cache_path, safe_destination_path};
 
 use crate::MergeError;
 use crate::inventory::{Content, Inventory};
@@ -96,6 +96,12 @@ impl CommitPlan {
         staged: Staged,
     ) -> Result<(), MergeError> {
         unity_package_core::normalize_relative_path(relative_path)?;
+        if is_package_cache_path(relative_path) {
+            return Err(MergeError::InvalidArguments(
+                "Library/PackageCache is managed by Unity and cannot be modified by merge"
+                    .to_owned(),
+            ));
+        }
         let key = relative_path.to_ascii_lowercase();
         if !self.touched.insert(key) {
             return Ok(());
