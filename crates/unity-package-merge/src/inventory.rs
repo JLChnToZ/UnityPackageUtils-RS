@@ -160,10 +160,10 @@ pub fn is_unity_yaml(contents: &[u8]) -> bool {
     if !is_likely_text(contents) {
         return false;
     }
-    let first_line = String::from_utf8_lossy(contents)
-        .lines()
+    let first_line = contents
+        .split(|byte| *byte == b'\n')
         .next()
-        .unwrap_or_default()
-        .to_owned();
-    first_line.starts_with("%YAML") || first_line.starts_with("fileFormatVersion:")
+        .unwrap_or_default();
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    first_line.starts_with(b"%YAML") || first_line.starts_with(b"fileFormatVersion:")
 }

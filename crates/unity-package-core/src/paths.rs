@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -16,34 +17,41 @@ pub enum PathError {
 }
 
 pub fn normalize_relative_path(path: &str) -> Result<String, PathError> {
-    let path = path.replace('\\', "/");
+    let path = if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
     if path.is_empty()
         || path.starts_with('/')
-        || Path::new(path.as_str()).is_absolute()
+        || Path::new(path.as_ref()).is_absolute()
         || looks_like_windows_absolute_path(&path)
     {
-        return Err(PathError::Escapes(path));
+        return Err(PathError::Escapes(path.to_string()));
     }
 
-    let mut parts = Vec::new();
+    let mut normalized = String::with_capacity(path.len());
     for part in path.split('/') {
         if part.is_empty() || part == "." {
             continue;
         }
         if part == ".." {
-            return Err(PathError::Escapes(path));
+            return Err(PathError::Escapes(path.to_string()));
         }
         if part.chars().any(|character| {
             character.is_control() || matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
         }) {
-            return Err(PathError::Invalid(path));
+            return Err(PathError::Invalid(path.to_string()));
         }
-        parts.push(part);
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
     }
-    if parts.is_empty() {
+    if normalized.is_empty() {
         return Err(PathError::Empty);
     }
-    Ok(parts.join("/"))
+    Ok(normalized)
 }
 
 fn looks_like_windows_absolute_path(path: &str) -> bool {

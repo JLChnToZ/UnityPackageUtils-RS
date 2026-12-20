@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -11,30 +13,35 @@ use crate::inventory::{Content, Inventory};
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Expected {
     Missing,
-    File(String),
+    File([u8; 32]),
     Directory,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Staged {
-    File(Vec<u8>),
+enum Staged<'a> {
+    File(Cow<'a, [u8]>),
     Directory,
     Delete,
 }
 
-#[derive(Clone, Debug)]
-struct Operation {
-    relative_path: String,
-    expected: Expected,
-    staged: Staged,
+pub(crate) enum ContentToStage<'a> {
+    File(Cow<'a, [u8]>),
+    Directory,
 }
 
-pub struct CommitPlan {
-    operations: Vec<Operation>,
+#[derive(Clone, Debug)]
+struct Operation<'a> {
+    relative_path: String,
+    expected: Expected,
+    staged: Staged<'a>,
+}
+
+pub struct CommitPlan<'a> {
+    operations: Vec<Operation<'a>>,
     touched: HashSet<String>,
 }
 
-impl CommitPlan {
+impl<'a> CommitPlan<'a> {
     pub fn new() -> Self {
         Self {
             operations: Vec::new(),
@@ -62,22 +69,29 @@ impl CommitPlan {
     pub fn stage_pair(
         &mut self,
         path: &str,
-        content: Content,
-        metadata: Vec<u8>,
+        content: ContentToStage<'a>,
+        metadata: Cow<'a, [u8]>,
         inventory: &Inventory,
     ) -> Result<(), MergeError> {
         let existing = inventory.get_path(path);
-        if !existing.is_some_and(|asset| asset.content == content) {
+        let unchanged = existing.is_some_and(|asset| match (&asset.content, &content) {
+            (Content::File(existing), ContentToStage::File(incoming)) => {
+                existing.as_slice() == incoming.as_ref()
+            }
+            (Content::Directory, ContentToStage::Directory) => true,
+            _ => false,
+        });
+        if !unchanged {
             self.add_operation(
                 path,
                 existing.map_or(Expected::Missing, |asset| expected_content(&asset.content)),
-                match &content {
-                    Content::File(contents) => Staged::File(contents.clone()),
-                    Content::Directory => Staged::Directory,
+                match content {
+                    ContentToStage::File(contents) => Staged::File(contents),
+                    ContentToStage::Directory => Staged::Directory,
                 },
             )?;
         }
-        if existing.is_none_or(|asset| asset.meta != metadata) {
+        if existing.is_none_or(|asset| asset.meta != metadata.as_ref()) {
             self.add_operation(
                 &format!("{path}.meta"),
                 existing.map_or(Expected::Missing, |asset| {
@@ -93,7 +107,7 @@ impl CommitPlan {
         &mut self,
         relative_path: &str,
         expected: Expected,
-        staged: Staged,
+        staged: Staged<'a>,
     ) -> Result<(), MergeError> {
         unity_package_core::normalize_relative_path(relative_path)?;
         if is_package_cache_path(relative_path) {
@@ -224,7 +238,7 @@ fn expected_content(content: &Content) -> Expected {
     }
 }
 
-fn staged_expected(staged: &Staged) -> Expected {
+fn staged_expected(staged: &Staged<'_>) -> Expected {
     match staged {
         Staged::File(contents) => Expected::File(hash_bytes(contents)),
         Staged::Directory => Expected::Directory,
@@ -234,7 +248,7 @@ fn staged_expected(staged: &Staged) -> Expected {
 
 fn expected_at(path: &Path) -> Result<Expected, MergeError> {
     if path.is_file() {
-        Ok(Expected::File(hash_bytes(&fs::read(path)?)))
+        Ok(Expected::File(hash_file(path)?))
     } else if path.is_dir() {
         Ok(Expected::Directory)
     } else {
@@ -242,8 +256,22 @@ fn expected_at(path: &Path) -> Result<Expected, MergeError> {
     }
 }
 
-fn hash_bytes(contents: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(contents))
+fn hash_bytes(contents: &[u8]) -> [u8; 32] {
+    Sha256::digest(contents).into()
+}
+
+fn hash_file(path: &Path) -> Result<[u8; 32], MergeError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hash.finalize().into())
 }
 
 #[cfg(test)]
@@ -266,15 +294,15 @@ mod tests {
         let mut plan = CommitPlan::new();
         plan.stage_pair(
             "Assets/First.txt",
-            Content::File(b"new first\n".to_vec()),
-            metadata("11111111111111111111111111111111"),
+            ContentToStage::File(Cow::Owned(b"new first\n".to_vec())),
+            Cow::Owned(metadata("11111111111111111111111111111111")),
             &inventory,
         )
         .unwrap();
         plan.stage_pair(
             "Assets/Second.txt",
-            Content::File(b"new second\n".to_vec()),
-            metadata("22222222222222222222222222222222"),
+            ContentToStage::File(Cow::Owned(b"new second\n".to_vec())),
+            Cow::Owned(metadata("22222222222222222222222222222222")),
             &inventory,
         )
         .unwrap();
@@ -304,8 +332,8 @@ mod tests {
         let mut plan = CommitPlan::new();
         plan.stage_pair(
             "Assets/First.txt",
-            Content::File(b"new\n".to_vec()),
-            metadata("11111111111111111111111111111111"),
+            ContentToStage::File(Cow::Owned(b"new\n".to_vec())),
+            Cow::Owned(metadata("11111111111111111111111111111111")),
             &inventory,
         )
         .unwrap();

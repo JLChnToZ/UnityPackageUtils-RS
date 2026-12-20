@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use similar::{Algorithm, DiffTag, capture_diff_slices};
@@ -30,9 +31,9 @@ impl TextMergeResult {
 pub struct TextError;
 
 #[derive(Clone, Debug)]
-struct Edit {
+struct Edit<'a> {
     base: Range<usize>,
-    replacement: Vec<String>,
+    replacement: Vec<&'a str>,
 }
 
 pub fn merge_text(
@@ -64,71 +65,79 @@ pub fn merge_text(
             (None, None) => break,
         };
         if cursor < next_start {
-            output.extend_from_slice(&base_lines[cursor..next_start]);
+            output.extend(
+                base_lines[cursor..next_start]
+                    .iter()
+                    .copied()
+                    .map(Cow::Borrowed),
+            );
         }
 
         let mut cluster_end = next_start;
-        let mut local_group = Vec::new();
-        let mut upstream_group = Vec::new();
+        let local_group_start = local_index;
+        let upstream_group_start = upstream_index;
         loop {
             let before = cluster_end;
             while let Some(edit) = local_edits.get(local_index)
                 && edit.base.start <= cluster_end
             {
                 cluster_end = cluster_end.max(edit.base.end);
-                local_group.push(edit.clone());
                 local_index += 1;
             }
             while let Some(edit) = upstream_edits.get(upstream_index)
                 && edit.base.start <= cluster_end
             {
                 cluster_end = cluster_end.max(edit.base.end);
-                upstream_group.push(edit.clone());
                 upstream_index += 1;
             }
             if cluster_end == before {
                 break;
             }
         }
+        let local_group = &local_edits[local_group_start..local_index];
+        let upstream_group = &upstream_edits[upstream_group_start..upstream_index];
         if local_group.is_empty() {
-            output.extend(apply_edits(
-                &base_lines,
-                next_start,
-                cluster_end,
-                &upstream_group,
-            ));
+            output.extend(
+                apply_edits(&base_lines, next_start, cluster_end, upstream_group)
+                    .into_iter()
+                    .map(Cow::Borrowed),
+            );
         } else if upstream_group.is_empty() {
-            output.extend(apply_edits(
-                &base_lines,
-                next_start,
-                cluster_end,
-                &local_group,
-            ));
+            output.extend(
+                apply_edits(&base_lines, next_start, cluster_end, local_group)
+                    .into_iter()
+                    .map(Cow::Borrowed),
+            );
         } else {
-            let local_result = apply_edits(&base_lines, next_start, cluster_end, &local_group);
-            let upstream_result =
-                apply_edits(&base_lines, next_start, cluster_end, &upstream_group);
+            let local_result = apply_edits(&base_lines, next_start, cluster_end, local_group);
+            let upstream_result = apply_edits(&base_lines, next_start, cluster_end, upstream_group);
             if local_result == upstream_result {
-                output.extend(local_result);
+                output.extend(local_result.into_iter().map(Cow::Borrowed));
             } else {
                 conflicts.push(TextConflict {
                     base_line: next_start + 1,
                     base_count: cluster_end.saturating_sub(next_start).max(1),
                     local_line: mapped_line(&local_edits, next_start, local_index),
                     upstream_line: mapped_line(&upstream_edits, next_start, upstream_index),
-                    local_lines: local_result.clone(),
-                    upstream_lines: upstream_result.clone(),
+                    local_lines: local_result.iter().copied().map(str::to_owned).collect(),
+                    upstream_lines: upstream_result.iter().copied().map(str::to_owned).collect(),
                 });
-                output.push(format!("<<<<<<< LOCAL (line {})", next_start + 1));
-                output.extend(local_result);
-                output.push("=======".to_owned());
-                output.extend(upstream_result);
-                output.push(format!(">>>>>>> UPSTREAM (line {})", next_start + 1));
+                output.push(Cow::Owned(format!(
+                    "<<<<<<< LOCAL (line {})",
+                    next_start + 1
+                )));
+                output.extend(local_result.into_iter().map(Cow::Borrowed));
+                output.push(Cow::Borrowed("======="));
+                output.extend(upstream_result.into_iter().map(Cow::Borrowed));
+                output.push(Cow::Owned(format!(
+                    ">>>>>>> UPSTREAM (line {})",
+                    next_start + 1
+                )));
             }
         }
         cursor = cluster_end;
     }
-    output.extend_from_slice(&base_lines[cursor..]);
+    output.extend(base_lines[cursor..].iter().copied().map(Cow::Borrowed));
     render(
         output,
         local_text.contains("\r\n"),
@@ -138,13 +147,25 @@ pub fn merge_text(
 }
 
 fn render(
-    lines: Vec<String>,
+    lines: Vec<Cow<'_, str>>,
     crlf: bool,
     final_newline: bool,
     conflicts: Vec<TextConflict>,
 ) -> Result<TextMergeResult, TextError> {
     let newline = if crlf { "\r\n" } else { "\n" };
-    let mut rendered = lines.join(newline);
+    let separator_bytes = if lines.len() > 1 {
+        newline.len() * (lines.len() - 1)
+    } else {
+        0
+    };
+    let mut rendered =
+        String::with_capacity(lines.iter().map(|line| line.len()).sum::<usize>() + separator_bytes);
+    for (index, line) in lines.iter().enumerate() {
+        if index != 0 {
+            rendered.push_str(newline);
+        }
+        rendered.push_str(line);
+    }
     if final_newline && !lines.is_empty() {
         rendered.push_str(newline);
     }
@@ -154,13 +175,13 @@ fn render(
     })
 }
 
-fn lines(text: &str) -> Vec<String> {
+fn lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
     let mut lines = text
         .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect::<Vec<_>>();
     if text.ends_with('\n') {
         lines.pop();
@@ -168,7 +189,7 @@ fn lines(text: &str) -> Vec<String> {
     lines
 }
 
-fn edits(base: &[String], changed: &[String]) -> Vec<Edit> {
+fn edits<'a>(base: &[&str], changed: &[&'a str]) -> Vec<Edit<'a>> {
     capture_diff_slices(Algorithm::Myers, base, changed)
         .into_iter()
         .filter_map(|operation| {
@@ -185,7 +206,7 @@ fn edits(base: &[String], changed: &[String]) -> Vec<Edit> {
         .collect()
 }
 
-fn apply_edits(base: &[String], start: usize, end: usize, edits: &[Edit]) -> Vec<String> {
+fn apply_edits<'a>(base: &[&'a str], start: usize, end: usize, edits: &[Edit<'a>]) -> Vec<&'a str> {
     let mut result = Vec::new();
     let mut cursor = start;
     for edit in edits {
@@ -201,7 +222,7 @@ fn apply_edits(base: &[String], start: usize, end: usize, edits: &[Edit]) -> Vec
     result
 }
 
-fn mapped_line(edits: &[Edit], base_line: usize, consumed: usize) -> usize {
+fn mapped_line(edits: &[Edit<'_>], base_line: usize, consumed: usize) -> usize {
     let mut delta: isize = 0;
     for edit in edits.iter().take(consumed) {
         if edit.base.start > base_line {

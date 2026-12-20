@@ -108,7 +108,7 @@ pub fn rewrite_guid_references(contents: &[u8], remaps: &HashMap<Guid, Guid>) ->
         if let Some(guid) = guid_token_at(contents, index)
             && let Some(replacement) = remaps.get(&guid)
         {
-            output.extend_from_slice(replacement.to_string().as_bytes());
+            write_hex_guid(&mut output, replacement);
             replacements += 1;
             index += 32;
             continue;
@@ -162,10 +162,12 @@ fn parse_script_guids(contents: &str) -> Vec<Guid> {
         .filter_map(|line| {
             let offset = line.find("guid:")? + "guid:".len();
             let token = line[offset..].trim_start();
-            let token = token
-                .chars()
-                .take_while(|character| character.is_ascii_hexdigit())
-                .collect::<String>();
+            let end = token
+                .as_bytes()
+                .iter()
+                .position(|byte| !byte.is_ascii_hexdigit())
+                .unwrap_or(token.len());
+            let token = &token[..end];
             token.parse().ok()
         })
         .collect::<Vec<_>>();
@@ -179,7 +181,8 @@ fn find_binary_references(contents: &[u8], remaps: &HashMap<Guid, Guid>) -> Vec<
         .keys()
         .copied()
         .filter(|guid| {
-            let expected = guid.to_string().into_bytes();
+            let mut expected = [0; 32];
+            write_hex_guid_bytes(&mut expected, *guid);
             contents.windows(expected.len()).any(|window| {
                 window
                     .iter()
@@ -188,6 +191,23 @@ fn find_binary_references(contents: &[u8], remaps: &HashMap<Guid, Guid>) -> Vec<
             })
         })
         .collect()
+}
+
+fn write_hex_guid(output: &mut Vec<u8>, guid: &Guid) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    output.reserve(32);
+    for byte in guid.as_bytes() {
+        output.push(HEX[(byte >> 4) as usize]);
+        output.push(HEX[(byte & 0x0f) as usize]);
+    }
+}
+
+fn write_hex_guid_bytes(output: &mut [u8; 32], guid: Guid) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (index, byte) in guid.as_bytes().iter().enumerate() {
+        output[index * 2] = HEX[(byte >> 4) as usize];
+        output[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
 }
 
 fn guid_token_at(contents: &[u8], index: usize) -> Option<Guid> {

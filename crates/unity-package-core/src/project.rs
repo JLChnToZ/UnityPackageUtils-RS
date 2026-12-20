@@ -210,10 +210,7 @@ fn enumerate_directory(
         }
         items.push(ScanItem::Metadata { path, asset_path });
     }
-    items.sort_by_key(|item| match item {
-        ScanItem::Directory(path) => path.clone(),
-        ScanItem::Metadata { path, .. } => path.clone(),
-    });
+    items.sort_by(|left, right| left.path().cmp(right.path()));
 
     let total = items.len();
     on_progress(ProjectScanProgress {
@@ -257,7 +254,7 @@ fn enumerate_directory(
                     output.push(ProjectAsset {
                         guid,
                         path: relative.to_string_lossy().replace('\\', "/"),
-                        asset_path: asset_path.clone(),
+                        asset_path,
                         meta_path: path,
                         kind,
                     });
@@ -273,6 +270,15 @@ fn enumerate_directory(
         });
     }
     Ok(())
+}
+
+impl ScanItem {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Directory(path) => path,
+            Self::Metadata { path, .. } => path,
+        }
+    }
 }
 
 fn read_project_metadata(metadata: &[u8]) -> Option<(Guid, AssetKind)> {

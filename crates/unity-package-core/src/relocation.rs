@@ -1,3 +1,4 @@
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 
 use crate::asset::{AssetKind, Guid, PackageAsset, ProjectAsset};
@@ -42,13 +43,25 @@ impl PathRelocator {
         package_directories: impl IntoIterator<Item = DirectoryIdentity>,
         destination_directories: impl IntoIterator<Item = DirectoryIdentity>,
     ) -> Self {
+        Self::new_borrowed(package_directories, destination_directories)
+    }
+
+    pub fn new_borrowed<P, D, PI, DI>(package_directories: P, destination_directories: D) -> Self
+    where
+        P: IntoIterator<Item = PI>,
+        D: IntoIterator<Item = DI>,
+        PI: Borrow<DirectoryIdentity>,
+        DI: Borrow<DirectoryIdentity>,
+    {
         let mut relocator = Self::default();
         for directory in package_directories {
+            let directory = directory.borrow();
             if let Ok(path) = normalize_path_key(&directory.path) {
                 relocator.package_directories.insert(path, directory.guid);
             }
         }
         for directory in destination_directories {
+            let directory = directory.borrow();
             let Ok(path) = normalize_relative_path(&directory.path) else {
                 continue;
             };
@@ -116,7 +129,11 @@ impl PathRelocator {
 }
 
 pub fn is_package_cache_path(path: &str) -> bool {
-    let path = path.replace('\\', "/");
+    let path: Cow<'_, str> = if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
     let mut parts = path.split('/').filter(|part| !part.is_empty());
     parts
         .next()

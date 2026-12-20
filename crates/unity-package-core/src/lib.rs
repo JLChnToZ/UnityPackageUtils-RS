@@ -10,8 +10,8 @@ pub use guid_remap::{
     AssetIdentity, GuidRewriteResult, generate_remapped_guid, rewrite_guid_references,
 };
 pub use package::{
-    PackageError, read_package, read_package_file, write_package, write_package_with_icon,
-    write_package_with_icon_progress,
+    PackageError, list_package, list_package_file, read_package, read_package_file, write_package,
+    write_package_with_icon, write_package_with_icon_progress,
 };
 pub use paths::{PathError, normalize_relative_path, safe_destination_path};
 pub use project::{

@@ -42,38 +42,50 @@ pub fn read_package<R: Read>(
     for entry in archive.entries()? {
         let mut entry = entry?;
         let entry_path = entry.path()?;
-        let components = entry_path
+        let mut components = entry_path
             .components()
-            .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let offset = components
-            .iter()
-            .position(|component| !component.is_empty() && component != ".")
-            .unwrap_or(components.len());
-        let components = &components[offset..];
-        if components.len() != 2 {
+            .filter(|component| !matches!(component, std::path::Component::CurDir));
+        let Some(guid_component) = components.next() else {
+            continue;
+        };
+        let Some(member_component) = components.next() else {
+            continue;
+        };
+        if components.next().is_some() {
             continue;
         }
-        let Ok(guid) = components[0].parse::<Guid>() else {
+        let Some(guid_text) = guid_component.as_os_str().to_str() else {
+            continue;
+        };
+        let Some(member) = member_component.as_os_str().to_str() else {
+            continue;
+        };
+        let member = match member {
+            "asset" => 0,
+            "asset.meta" => 1,
+            "pathname" => 2,
+            _ => continue,
+        };
+        let Ok(guid) = guid_text.parse::<Guid>() else {
             continue;
         };
         let mut contents = Vec::new();
         if !entry.header().entry_type().is_dir() {
+            if let Ok(size) = usize::try_from(entry.size()) {
+                contents.reserve(size);
+            }
             entry.read_to_end(&mut contents)?;
         }
         let partial = partials.entry(guid).or_insert_with(|| {
             order.push(guid);
             PartialAsset::default()
         });
-        match components[1].as_str() {
-            "asset" if !entry.header().entry_type().is_dir() => partial.content = Some(contents),
-            "asset.meta" => partial.meta = Some(contents),
-            "pathname" => {
-                let path = String::from_utf8_lossy(&contents)
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
+        match member {
+            0 if !entry.header().entry_type().is_dir() => partial.content = Some(contents),
+            1 => partial.meta = Some(contents),
+            2 => {
+                let text = String::from_utf8_lossy(&contents);
+                let path = text.lines().next().unwrap_or_default().to_owned();
                 partial.path = Some(normalize_relative_path(&path)?);
             }
             _ => continue,
@@ -182,6 +194,48 @@ pub fn read_package_file(
     read_package(File::open(path)?, reject_incomplete)
 }
 
+pub fn list_package<R: Read>(reader: R) -> Result<Vec<(Guid, String)>, PackageError> {
+    let mut archive = Archive::new(GzDecoder::new(reader));
+    let mut entries = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?;
+        let mut components = entry_path
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir));
+        let Some(guid_component) = components.next() else {
+            continue;
+        };
+        let Some(member_component) = components.next() else {
+            continue;
+        };
+        if components.next().is_some()
+            || member_component.as_os_str() != std::ffi::OsStr::new("pathname")
+        {
+            continue;
+        }
+        let Some(guid_text) = guid_component.as_os_str().to_str() else {
+            continue;
+        };
+        let Ok(guid) = guid_text.parse::<Guid>() else {
+            continue;
+        };
+        let mut contents = Vec::new();
+        if let Ok(size) = usize::try_from(entry.size()) {
+            contents.reserve(size);
+        }
+        entry.read_to_end(&mut contents)?;
+        let text = String::from_utf8_lossy(&contents);
+        let path = text.lines().next().unwrap_or_default();
+        entries.push((guid, normalize_relative_path(path)?));
+    }
+    Ok(entries)
+}
+
+pub fn list_package_file(path: &Path) -> Result<Vec<(Guid, String)>, PackageError> {
+    list_package(File::open(path)?)
+}
+
 fn append_member<W: Write>(
     builder: &mut Builder<W>,
     path: String,
@@ -253,6 +307,25 @@ mod tests {
         let mut reported = 0;
         write_package_with_icon_progress(Vec::new(), &assets, 5, None, || reported += 1).unwrap();
         assert_eq!(reported, assets.len());
+    }
+
+    #[test]
+    fn lists_paths_without_requiring_complete_assets() {
+        let guid = "55555555555555555555555555555555";
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = Builder::new(encoder);
+        append_member(
+            &mut builder,
+            format!("{guid}/pathname"),
+            b"Assets/Listed.txt",
+        )
+        .unwrap();
+        let package = builder.into_inner().unwrap().finish().unwrap();
+
+        assert_eq!(
+            list_package(Cursor::new(package)).unwrap(),
+            vec![(guid.parse().unwrap(), "Assets/Listed.txt".to_owned())]
+        );
     }
 
     #[test]

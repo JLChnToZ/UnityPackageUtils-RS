@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use unity_package_core::{
     AssetIdentity, AssetKind, DirectoryIdentity, Guid, PackageAsset, PathRelocator,
-    generate_remapped_guid, is_package_cache_path, read_package_file,
+    generate_remapped_guid, is_package_cache_path, list_package_file, read_package_file,
     read_project_with_scan_progress, rewrite_guid_references, safe_destination_path,
 };
 
@@ -26,13 +26,13 @@ pub fn run(args: ExtractArgs, progress: &Progress) -> Result<(), CommandError> {
         let filters = PathFilters::new(&args.filters)?;
         for package in args.packages {
             progress.phase(format!("Reading {}", package.display()));
-            let assets = read_package_file(&package, false)?;
+            let assets = list_package_file(&package)?;
             progress.begin(format!("Listing {}", package.display()), assets.len());
-            for asset in assets {
-                if filters.includes(&asset.path) {
-                    println!("{} (GUID: {})", asset.path, asset.guid);
+            for (guid, path) in assets {
+                if filters.includes(&path) {
+                    println!("{} (GUID: {})", path, guid);
                 } else {
-                    println!("(Skipped) {} (GUID: {})", asset.path, asset.guid);
+                    println!("(Skipped) {} (GUID: {})", path, guid);
                 }
                 progress.increment();
             }
@@ -69,12 +69,12 @@ pub fn run(args: ExtractArgs, progress: &Progress) -> Result<(), CommandError> {
             collision_policy,
             progress,
         )?;
-        let relocator = PathRelocator::new(
+        let relocator = PathRelocator::new_borrowed(
             assets
                 .iter()
                 .filter(|asset| asset.kind == AssetKind::Directory)
                 .map(DirectoryIdentity::from),
-            destination_directories.clone(),
+            destination_directories.iter(),
         );
         progress.begin(
             format!(
@@ -295,6 +295,9 @@ fn prepare_package_assets(
         }
     }
 
+    if remaps.is_empty() {
+        return Ok(skipped);
+    }
     for asset in assets {
         if !filters.includes(&asset.path) {
             continue;

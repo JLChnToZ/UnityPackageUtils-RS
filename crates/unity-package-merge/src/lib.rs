@@ -4,6 +4,7 @@ mod inventory;
 mod text;
 mod yaml;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -16,7 +17,7 @@ use unity_package_core::{Guid, PathRelocator, ProjectScanProgress, is_package_ca
 pub use conflict::{ConflictResolver, MergeChoice, MergePolicy};
 pub use text::{TextConflict, TextMergeResult};
 
-use commit::CommitPlan;
+use commit::{CommitPlan, ContentToStage};
 use conflict::PolicyResolver;
 use inventory::{Content, Inventory, InventoryAsset};
 
@@ -224,17 +225,17 @@ pub fn merge_with_resolver_and_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_asset(
+fn plan_asset<'a>(
     guid: Guid,
-    old: Option<&InventoryAsset>,
-    new: Option<&InventoryAsset>,
-    local: Option<&InventoryAsset>,
-    local_inventory: &Inventory,
+    old: Option<&'a InventoryAsset>,
+    new: Option<&'a InventoryAsset>,
+    local: Option<&'a InventoryAsset>,
+    local_inventory: &'a Inventory,
     relocator: &PathRelocator,
     yaml: Option<&yaml::UnityYamlMergeRunner>,
     resolver: &mut dyn ConflictResolver,
     session: &Path,
-    plan: &mut CommitPlan,
+    plan: &mut CommitPlan<'a>,
     summary: &mut MergeSummary,
     progress: &mut dyn FnMut(MergeProgress),
 ) -> Result<(), MergeError> {
@@ -351,13 +352,13 @@ fn plan_asset(
         )? {
             MergeChoice::Local => (
                 &local_asset.path,
-                local_asset.content.clone(),
-                local_asset.meta.clone(),
+                content_to_stage(&local_asset.content),
+                Cow::Borrowed(local_asset.meta.as_slice()),
             ),
             MergeChoice::Upstream => (
                 &new_asset.path,
-                new_asset.content.clone(),
-                new_asset.meta.clone(),
+                content_to_stage(&new_asset.content),
+                Cow::Borrowed(new_asset.meta.as_slice()),
             ),
             MergeChoice::Edit | MergeChoice::Abort | MergeChoice::None => {
                 return Err(MergeError::Conflict(format!(
@@ -435,9 +436,9 @@ fn plan_asset(
         plan.delete_pair(&local_asset.path, local_inventory)?;
     }
     let content = if new_asset.is_directory() {
-        Content::Directory
+        ContentToStage::Directory
     } else {
-        Content::File(merged_content.expect("file merge always has an upstream side"))
+        ContentToStage::File(merged_content.expect("file merge always has an upstream side"))
     };
     plan.stage_pair(&target_path, content, merged_meta, local_inventory)?;
     summary.messages.push(format!("{target_path} ({guid})"));
@@ -479,28 +480,28 @@ fn merge_path(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merge_content(
-    base: Option<&[u8]>,
-    local: Option<&[u8]>,
-    upstream: &[u8],
+fn merge_content<'a>(
+    base: Option<&'a [u8]>,
+    local: Option<&'a [u8]>,
+    upstream: &'a [u8],
     description: &str,
     unity_yaml: bool,
     yaml: Option<&yaml::UnityYamlMergeRunner>,
     resolver: &mut dyn ConflictResolver,
     session: &Path,
     progress: &mut dyn FnMut(MergeProgress),
-) -> Result<Option<Vec<u8>>, MergeError> {
+) -> Result<Option<Cow<'a, [u8]>>, MergeError> {
     let Some(local) = local else {
-        return Ok(Some(upstream.to_vec()));
+        return Ok(Some(Cow::Borrowed(upstream)));
     };
     if local == upstream {
-        return Ok(Some(local.to_vec()));
+        return Ok(Some(Cow::Borrowed(local)));
     }
     if base == Some(local) {
-        return Ok(Some(upstream.to_vec()));
+        return Ok(Some(Cow::Borrowed(upstream)));
     }
     if base == Some(upstream) {
-        return Ok(Some(local.to_vec()));
+        return Ok(Some(Cow::Borrowed(local)));
     }
     if let (Some(base), Some(yaml)) = (base, yaml)
         && (unity_yaml
@@ -509,7 +510,7 @@ fn merge_content(
             || inventory::is_unity_yaml(upstream))
         && let Some(merged) = yaml.try_merge(base, local, upstream, session)?
     {
-        return Ok(Some(merged));
+        return Ok(Some(Cow::Owned(merged)));
     }
     if let Some(base) = base
         && inventory::is_likely_text(base)
@@ -518,7 +519,7 @@ fn merge_content(
     {
         let result = text::merge_text(base, local, upstream)?;
         if result.is_clean() {
-            return Ok(Some(result.output));
+            return Ok(Some(Cow::Owned(result.output)));
         }
         let digest = Sha256::digest(description.as_bytes());
         let conflict_path = session.join(format!(
@@ -541,11 +542,11 @@ fn merge_content(
                 MergeChoice::Edit => {
                     let edited = fs::read(&conflict_path)?;
                     if !contains_conflict_markers(&edited) {
-                        return Ok(Some(edited));
+                        return Ok(Some(Cow::Owned(edited)));
                     }
                 }
-                MergeChoice::Local => return Ok(Some(local.to_vec())),
-                MergeChoice::Upstream => return Ok(Some(upstream.to_vec())),
+                MergeChoice::Local => return Ok(Some(Cow::Borrowed(local))),
+                MergeChoice::Upstream => return Ok(Some(Cow::Borrowed(upstream))),
                 MergeChoice::Abort | MergeChoice::None => {
                     return Err(MergeError::Conflict(format!(
                         "{description}: text changes are unresolved"
@@ -558,11 +559,18 @@ fn merge_content(
         resolver,
         &format!("{description}: both destination and upstream changed the same content"),
     )? {
-        MergeChoice::Local => Ok(Some(local.to_vec())),
-        MergeChoice::Upstream => Ok(Some(upstream.to_vec())),
+        MergeChoice::Local => Ok(Some(Cow::Borrowed(local))),
+        MergeChoice::Upstream => Ok(Some(Cow::Borrowed(upstream))),
         MergeChoice::Edit | MergeChoice::Abort | MergeChoice::None => Err(MergeError::Conflict(
             format!("{description}: overlapping or binary content changes are unresolved"),
         )),
+    }
+}
+
+fn content_to_stage(content: &Content) -> ContentToStage<'_> {
+    match content {
+        Content::File(contents) => ContentToStage::File(Cow::Borrowed(contents)),
+        Content::Directory => ContentToStage::Directory,
     }
 }
 
@@ -607,10 +615,15 @@ fn report_text_conflicts(description: &str, result: &TextMergeResult) {
     }
 }
 
-fn contains_conflict_markers(contents: &[u8]) -> bool {
-    String::from_utf8_lossy(contents).lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
+pub(crate) fn contains_conflict_markers(contents: &[u8]) -> bool {
+    contents.split(|byte| *byte == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let offset = line
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        let line = &line[offset..];
+        line.starts_with(b"<<<<<<<") || line.starts_with(b"=======") || line.starts_with(b">>>>>>>")
     })
 }
 

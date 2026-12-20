@@ -30,7 +30,11 @@ impl UnityYamlMergeRunner {
         upstream: &[u8],
         session: &Path,
     ) -> Result<Option<Vec<u8>>, MergeError> {
-        let digest = Sha256::digest([base, local, upstream].concat());
+        let mut hash = Sha256::new();
+        hash.update(base);
+        hash.update(local);
+        hash.update(upstream);
+        let digest = hash.finalize();
         let folder = session.join(
             digest
                 .iter()
@@ -59,12 +63,7 @@ impl UnityYamlMergeRunner {
             return Ok(None);
         }
         let merged = fs::read(output_path)?;
-        if String::from_utf8_lossy(&merged).lines().any(|line| {
-            let line = line.trim_start();
-            line.starts_with("<<<<<<<")
-                || line.starts_with("=======")
-                || line.starts_with(">>>>>>>")
-        }) {
+        if crate::contains_conflict_markers(&merged) {
             Ok(None)
         } else {
             Ok(Some(merged))
