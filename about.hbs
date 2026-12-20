@@ -1,0 +1,26 @@
+Third-Party Dependency Notices
+=============================
+
+This section lists the third-party Rust crates included in the UnityPackageUtil
+executable, their license expressions, and the full license/copyright notices
+preserved from their distributed source packages.
+
+Components
+----------
+
+{{#each crates}}
+- {{package.name}} {{package.version}} ({{license}})
+{{/each}}
+
+License and Copyright Notices
+-----------------------------
+{{#each licenses}}
+
+{{name}}
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{text}}
+{{/each}}

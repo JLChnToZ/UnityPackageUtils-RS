@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 
 use unity_package_core::{
     AssetKind, Guid, PackageAsset, find_project_root, read_guid, read_package_file,
-    write_package_with_icon,
+    write_package_with_icon_progress,
 };
 
 use crate::commands::{CommandError, PackArgs};
 use crate::filters::PathFilters;
 use crate::policy::{ReplacePolicy, resolve_conflict, select_policy};
+use crate::progress::Progress;
 
-pub fn run(mut args: PackArgs) -> Result<(), CommandError> {
+pub fn run(mut args: PackArgs, progress: &Progress) -> Result<(), CommandError> {
     if args.sources.is_empty() {
         let root = find_project_root(&[])?;
         args.sources = vec![root.join("Assets"), root.join("Packages")];
@@ -54,13 +55,27 @@ pub fn run(mut args: PackArgs) -> Result<(), CommandError> {
             &mut assets,
             &mut by_path,
             &mut seen,
+            progress,
         )?;
     }
-    let icon = args.icon.as_deref().map(read_icon).transpose()?.flatten();
+    progress.phase("Reading package icon");
+    let icon = args
+        .icon
+        .as_deref()
+        .map(|path| read_icon(path, progress))
+        .transpose()?
+        .flatten();
     let mut assets = assets.into_values().collect::<Vec<_>>();
     assets.sort_by_key(|asset| asset.guid);
+    progress.begin("Writing package", assets.len());
     if args.dry_run {
-        write_package_with_icon(io::sink(), &assets, args.compression_level, icon.as_deref())?;
+        write_package_with_icon_progress(
+            io::sink(),
+            &assets,
+            args.compression_level,
+            icon.as_deref(),
+            || progress.increment(),
+        )?;
     } else {
         if let Some(parent) = output
             .parent()
@@ -68,11 +83,12 @@ pub fn run(mut args: PackArgs) -> Result<(), CommandError> {
         {
             fs::create_dir_all(parent)?;
         }
-        write_package_with_icon(
+        write_package_with_icon_progress(
             File::create(&output)?,
             &assets,
             args.compression_level,
             icon.as_deref(),
+            || progress.increment(),
         )?;
     }
     println!("Packed {} asset(s) into {}", assets.len(), output.display());
@@ -88,6 +104,7 @@ fn collect_source(
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
     seen: &mut HashSet<PathBuf>,
+    progress: &Progress,
 ) -> Result<(), CommandError> {
     if !source.exists() {
         return Err(CommandError::InvalidArguments(format!(
@@ -95,7 +112,9 @@ fn collect_source(
             source.display()
         )));
     }
-    collect_path(source, root, filters, policy, assets, by_path, seen)
+    collect_path(
+        source, root, filters, policy, assets, by_path, seen, progress,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,7 +126,9 @@ fn collect_path(
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
     seen: &mut HashSet<PathBuf>,
+    progress: &Progress,
 ) -> Result<(), CommandError> {
+    progress.phase(format!("Scanning {}", path.display()));
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(key) {
         return Ok(());
@@ -127,9 +148,18 @@ fn collect_path(
         {
             return Ok(());
         }
-        add_project_directory(path, root, filters, policy, assets, by_path)?;
+        add_project_directory(path, root, filters, policy, assets, by_path, progress)?;
         for entry in fs::read_dir(path)? {
-            collect_path(&entry?.path(), root, filters, policy, assets, by_path, seen)?;
+            collect_path(
+                &entry?.path(),
+                root,
+                filters,
+                policy,
+                assets,
+                by_path,
+                seen,
+                progress,
+            )?;
         }
         return Ok(());
     }
@@ -138,8 +168,15 @@ fn collect_path(
             .to_string_lossy()
             .eq_ignore_ascii_case("unitypackage")
     }) {
-        for asset in read_package_file(path, false)? {
-            add_asset(asset, filters, policy, assets, by_path)?;
+        progress.phase(format!("Reading {}", path.display()));
+        let package_assets = read_package_file(path, false)?;
+        progress.begin(
+            format!("Importing {}", path.display()),
+            package_assets.len(),
+        );
+        for asset in package_assets {
+            add_asset(asset, filters, policy, assets, by_path, progress)?;
+            progress.increment();
         }
         return Ok(());
     }
@@ -157,13 +194,13 @@ fn collect_path(
     let metadata = match fs::read(&meta_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!("(Ignored) {relative} (GUID not found or invalid)");
+            progress.suspend(|| eprintln!("(Ignored) {relative} (GUID not found or invalid)"));
             return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
     let Some(guid) = read_guid(&metadata) else {
-        eprintln!("(Ignored) {relative} (GUID not found or invalid)");
+        progress.suspend(|| eprintln!("(Ignored) {relative} (GUID not found or invalid)"));
         return Ok(());
     };
     add_asset(
@@ -178,6 +215,7 @@ fn collect_path(
         policy,
         assets,
         by_path,
+        progress,
     )
 }
 
@@ -188,6 +226,7 @@ fn add_project_directory(
     policy: &mut ReplacePolicy,
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
+    progress: &Progress,
 ) -> Result<(), CommandError> {
     let meta_path = PathBuf::from(format!("{}.meta", path.display()));
     if !meta_path.is_file() {
@@ -209,6 +248,7 @@ fn add_project_directory(
         policy,
         assets,
         by_path,
+        progress,
     )
 }
 
@@ -218,6 +258,7 @@ fn add_asset(
     policy: &mut ReplacePolicy,
     assets: &mut HashMap<Guid, PackageAsset>,
     by_path: &mut HashMap<String, Guid>,
+    progress: &Progress,
 ) -> Result<(), CommandError> {
     if !filters.includes(&asset.path) {
         println!("(Skipped) {} (GUID: {})", asset.path, asset.guid);
@@ -230,6 +271,7 @@ fn add_asset(
                 "same GUID already exists: {}\nexisting: {}\nnew: {}",
                 asset.guid, existing.path, asset.path
             ),
+            progress,
         )? {
             println!("(Ignored) {} (duplicate GUID: {})", asset.path, asset.guid);
             return Ok(());
@@ -249,6 +291,7 @@ fn add_asset(
                 "same path already exists: {} (GUID: {other_guid})",
                 asset.path
             ),
+            progress,
         )? {
             return Ok(());
         }
@@ -274,14 +317,14 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, CommandError> {
         .replace('\\', "/"))
 }
 
-fn read_icon(path: &Path) -> Result<Option<Vec<u8>>, CommandError> {
+fn read_icon(path: &Path, progress: &Progress) -> Result<Option<Vec<u8>>, CommandError> {
     if !path.is_file() {
-        eprintln!("file not found: {}", path.display());
+        progress.suspend(|| eprintln!("file not found: {}", path.display()));
         return Ok(None);
     }
     let bytes = fs::read(path)?;
     if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        eprintln!("invalid PNG file, icon will not be included");
+        progress.suspend(|| eprintln!("invalid PNG file, icon will not be included"));
         return Ok(None);
     }
     Ok(Some(bytes))

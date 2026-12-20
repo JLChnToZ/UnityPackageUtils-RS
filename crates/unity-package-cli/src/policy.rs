@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 
 use crate::commands::CommandError;
+use crate::progress::Progress;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplacePolicy {
@@ -28,11 +29,15 @@ pub fn select_policy(
     }
 }
 
-pub fn resolve_conflict(policy: &mut ReplacePolicy, prompt: &str) -> Result<bool, CommandError> {
+pub fn resolve_conflict(
+    policy: &mut ReplacePolicy,
+    prompt: &str,
+    progress: &Progress,
+) -> Result<bool, CommandError> {
     match policy {
         ReplacePolicy::Replace => Ok(true),
         ReplacePolicy::Keep => Ok(false),
-        ReplacePolicy::Ask => {
+        ReplacePolicy::Ask => progress.suspend(|| {
             eprint!("{prompt} [y/N/a/s] ");
             io::stderr().flush()?;
             let mut answer = String::new();
@@ -49,6 +54,6 @@ pub fn resolve_conflict(policy: &mut ReplacePolicy, prompt: &str) -> Result<bool
                 }
                 _ => Ok(false),
             }
-        }
+        }),
     }
 }

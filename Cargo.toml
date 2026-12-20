@@ -17,6 +17,7 @@ repository = "https://github.com/JLChnToZ/UnityPackageUtils"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 globset = "0.4"
+indicatif = "0.18"
 sha2 = "0.10"
 similar = { version = "2.7", default-features = false }
 tar = "0.4"
@@ -25,7 +26,7 @@ thiserror = "2.0"
 
 [profile.release]
 codegen-units = 1
-lto = "thin"
-opt-level = "s"
+lto = "fat"
+opt-level = "z"
 panic = "abort"
 strip = true

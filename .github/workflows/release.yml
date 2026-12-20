@@ -47,6 +47,20 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate combined license
+        shell: pwsh
+        run: .\scripts\build-release-license.ps1
+
+      - name: Upload combined license
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-license-${{ steps.validate.outputs.version }}
+          path: release-license/LICENSE
+          if-no-files-found: error
+
   test:
     needs: prepare
     runs-on: ubuntu-latest
@@ -97,10 +111,21 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Test release build script
+        shell: pwsh
+        run: .\scripts\test-build-release.ps1
+
+      - name: Download combined license
+        uses: actions/download-artifact@v4
+        with:
+          name: release-license-${{ needs.prepare.outputs.version }}
+          path: release-license
+
       - name: Build executable
+        shell: pwsh
         env:
           UNITY_PACKAGE_UTIL_VERSION: ${{ needs.prepare.outputs.version }}
-        run: cargo build --release --target "${{ matrix.target }}" -p unity-package-cli
+        run: .\scripts\build-release.ps1 -Target "${{ matrix.target }}"
 
       - name: Verify executable
         run: target/${{ matrix.target }}/release/${{ matrix.executable }} --version
@@ -115,9 +140,31 @@ jobs:
           $publish = Join-Path "publish" $env:TARGET
           New-Item -ItemType Directory -Force $publish | Out-Null
           Copy-Item (Join-Path "target" "$env:TARGET/release/$env:EXECUTABLE") $publish
-          Copy-Item README.md, LICENSE $publish
+          Copy-Item README.md $publish
+          Copy-Item (Join-Path "release-license" "LICENSE") $publish
+          $licenseText = Get-Content (Join-Path $publish "LICENSE") -Raw
+          if (-not $licenseText.Contains("THIRD-PARTY DEPENDENCY NOTICES")) {
+            throw "The release LICENSE does not contain third-party dependency notices."
+          }
           $archive = "UnityPackageUtil-Rust-$env:TAG-$env:TARGET.zip"
           Compress-Archive -Path "$publish/*" -DestinationPath $archive -Force
+          $verificationDirectory = Join-Path $env:RUNNER_TEMP "UnityPackageUtil-Rust-$env:TARGET-archive-check"
+          try {
+            Expand-Archive -Path $archive -DestinationPath $verificationDirectory -Force
+            $packagedLicense = Join-Path $verificationDirectory "LICENSE"
+            if (-not (Test-Path $packagedLicense)) {
+              throw "The release archive does not contain LICENSE."
+            }
+            $sourceHash = (Get-FileHash (Join-Path $publish "LICENSE") -Algorithm SHA256).Hash
+            $packagedHash = (Get-FileHash $packagedLicense -Algorithm SHA256).Hash
+            if ($packagedHash -cne $sourceHash) {
+              throw "The LICENSE in the release archive differs from the staged combined license."
+            }
+          } finally {
+            if (Test-Path $verificationDirectory) {
+              Remove-Item $verificationDirectory -Recurse -Force
+            }
+          }
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content "$archive.sha256" "$hash  $archive"
 

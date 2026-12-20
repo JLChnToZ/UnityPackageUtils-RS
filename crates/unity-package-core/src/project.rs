@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::asset::{AssetKind, Guid, ProjectAsset};
-use crate::package::is_folder_metadata;
 use crate::paths::{PathError, relative_file_name};
 
 #[derive(Debug, Error)]
@@ -18,6 +18,17 @@ pub enum ProjectError {
     Io(#[from] std::io::Error),
     #[error("project path could not be normalized: {0}")]
     Path(#[from] PathError),
+}
+
+pub const PROJECT_SCAN_PROGRESS_TOTAL: u16 = 10_000;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectScanProgress {
+    pub path: PathBuf,
+    pub depth: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub position: u16,
 }
 
 pub fn is_unity_project(path: &Path) -> bool {
@@ -72,71 +83,219 @@ pub fn read_project(
     root: &Path,
     include_orphan_metadata: bool,
 ) -> Result<Vec<ProjectAsset>, ProjectError> {
+    read_project_with_scan_progress(root, include_orphan_metadata, |_| {})
+}
+
+pub fn read_project_with_progress(
+    root: &Path,
+    include_orphan_metadata: bool,
+    mut on_directory: impl FnMut(&Path),
+) -> Result<Vec<ProjectAsset>, ProjectError> {
+    let mut visited = HashSet::new();
+    read_project_with_scan_progress(root, include_orphan_metadata, |progress| {
+        if visited.insert(progress.path.clone()) {
+            on_directory(&progress.path);
+        }
+    })
+}
+
+pub fn read_project_with_scan_progress(
+    root: &Path,
+    include_orphan_metadata: bool,
+    mut on_progress: impl FnMut(ProjectScanProgress),
+) -> Result<Vec<ProjectAsset>, ProjectError> {
     let root = root.canonicalize()?;
     if !is_unity_project(&root) {
         return Err(ProjectError::NotAProject(root));
     }
     let mut result = Vec::new();
-    for start in ["Assets", "Packages", "Library/PackageCache"] {
-        enumerate_root(
+    let roots = ["Assets", "Packages", "Library/PackageCache"]
+        .into_iter()
+        .map(|start| root.join(start))
+        .filter(|start| start.is_dir())
+        .collect::<Vec<_>>();
+    for (index, start) in roots.iter().enumerate() {
+        let range_start = PROJECT_SCAN_PROGRESS_TOTAL as usize * index / roots.len();
+        let range_end = PROJECT_SCAN_PROGRESS_TOTAL as usize * (index + 1) / roots.len();
+        enumerate_directory(
             &root,
-            &root.join(start),
+            start,
             include_orphan_metadata,
             &mut result,
+            &mut on_progress,
+            ScanRange {
+                start: range_start,
+                end: range_end,
+                depth: 0,
+            },
         )?;
     }
     Ok(result)
 }
 
-fn enumerate_root(
+enum ScanItem {
+    Directory(PathBuf),
+    Metadata { path: PathBuf, asset_path: PathBuf },
+}
+
+#[derive(Clone, Copy)]
+struct ScanRange {
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+fn enumerate_directory(
     root: &Path,
-    start: &Path,
+    directory: &Path,
     include_orphan_metadata: bool,
     output: &mut Vec<ProjectAsset>,
+    on_progress: &mut impl FnMut(ProjectScanProgress),
+    range: ScanRange,
 ) -> Result<(), ProjectError> {
-    let mut queue = VecDeque::from([start.to_path_buf()]);
-    while let Some(directory) = queue.pop_front() {
-        if !directory.is_dir() {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    let relative = directory.strip_prefix(root).unwrap_or(directory);
+    if should_skip(relative, directory) {
+        return Ok(());
+    }
+
+    on_progress(ProjectScanProgress {
+        path: directory.to_path_buf(),
+        depth: range.depth,
+        completed: 0,
+        total: 0,
+        position: range.start as u16,
+    });
+
+    let entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    let mut entry_types = HashMap::<OsString, fs::FileType>::with_capacity(entries.len());
+    let mut items = Vec::new();
+    for entry in &entries {
+        let file_type = entry.file_type()?;
+        entry_types.insert(entry.file_name(), file_type);
+    }
+    for entry in &entries {
+        let path = entry.path();
+        let file_type = entry_types
+            .get(&entry.file_name())
+            .copied()
+            .expect("all directory entries were classified");
+        let is_directory = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
+        if is_directory {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            if !should_skip(relative, &path) {
+                items.push(ScanItem::Directory(path));
+            }
             continue;
         }
-        let relative = directory.strip_prefix(root).unwrap_or(&directory);
-        if should_skip(relative, &directory) {
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("meta"))
+            || path.file_name().and_then(|name| name.to_str()).is_none()
+        {
             continue;
         }
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                queue.push_back(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("meta"))
-                && let Some(name) = path.file_name().and_then(|name| name.to_str())
-            {
-                let asset_path = path.with_file_name(&name[..name.len() - 5]);
-                if !asset_path.exists() && !include_orphan_metadata {
-                    continue;
-                }
-                let metadata = fs::read(&path)?;
-                let Some(guid) = read_guid(&metadata) else {
-                    continue;
-                };
-                let relative = asset_path.strip_prefix(root).unwrap_or(&asset_path);
-                output.push(ProjectAsset {
-                    guid,
-                    path: relative.to_string_lossy().replace('\\', "/"),
-                    asset_path: asset_path.clone(),
-                    meta_path: path,
-                    kind: if is_folder_metadata(&metadata) {
-                        AssetKind::Directory
-                    } else {
-                        AssetKind::File
-                    },
-                });
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap();
+        let asset_name = &name[..name.len() - 5];
+        let asset_path = path.with_file_name(asset_name);
+        if !include_orphan_metadata {
+            let Some(asset_type) = entry_types.get(&OsString::from(asset_name)) else {
+                continue;
+            };
+            if asset_type.is_symlink() && !asset_path.exists() {
+                continue;
             }
         }
+        items.push(ScanItem::Metadata { path, asset_path });
+    }
+    items.sort_by_key(|item| match item {
+        ScanItem::Directory(path) => path.clone(),
+        ScanItem::Metadata { path, .. } => path.clone(),
+    });
+
+    let total = items.len();
+    on_progress(ProjectScanProgress {
+        path: directory.to_path_buf(),
+        depth: range.depth,
+        completed: 0,
+        total,
+        position: range.start as u16,
+    });
+    if total == 0 {
+        on_progress(ProjectScanProgress {
+            path: directory.to_path_buf(),
+            depth: range.depth,
+            completed: 0,
+            total,
+            position: range.end as u16,
+        });
+        return Ok(());
+    }
+
+    for (index, item) in items.into_iter().enumerate() {
+        let item_start = range.start + (range.end - range.start) * index / total;
+        let item_end = range.start + (range.end - range.start) * (index + 1) / total;
+        match item {
+            ScanItem::Directory(path) => enumerate_directory(
+                root,
+                &path,
+                include_orphan_metadata,
+                output,
+                on_progress,
+                ScanRange {
+                    start: item_start,
+                    end: item_end,
+                    depth: range.depth + 1,
+                },
+            )?,
+            ScanItem::Metadata { path, asset_path } => {
+                let metadata = fs::read(&path)?;
+                if let Some((guid, kind)) = read_project_metadata(&metadata) {
+                    let relative = asset_path.strip_prefix(root).unwrap_or(&asset_path);
+                    output.push(ProjectAsset {
+                        guid,
+                        path: relative.to_string_lossy().replace('\\', "/"),
+                        asset_path: asset_path.clone(),
+                        meta_path: path,
+                        kind,
+                    });
+                }
+            }
+        }
+        on_progress(ProjectScanProgress {
+            path: directory.to_path_buf(),
+            depth: range.depth,
+            completed: index + 1,
+            total,
+            position: item_end as u16,
+        });
     }
     Ok(())
+}
+
+fn read_project_metadata(metadata: &[u8]) -> Option<(Guid, AssetKind)> {
+    let text = String::from_utf8_lossy(metadata);
+    let mut guid = None;
+    let mut kind = AssetKind::File;
+    for line in text.lines() {
+        if guid.is_none()
+            && let Some(value) = line.strip_prefix("guid:")
+        {
+            guid = value.trim().parse().ok();
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.trim() == "folderAsset"
+            && matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "yes" | "true" | "1"
+            )
+        {
+            kind = AssetKind::Directory;
+        }
+    }
+    guid.map(|guid| (guid, kind))
 }
 
 fn should_skip(relative: &Path, absolute: &Path) -> bool {
@@ -171,5 +330,151 @@ mod tests {
             read_guid(metadata).unwrap().to_string(),
             "0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn reports_directories_while_reading_project() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "unity-package-project-progress-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("Assets/Nested")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Assets/Nested/Example.txt"), "contents\n").unwrap();
+        fs::write(
+            root.join("Assets/Nested/Example.txt.meta"),
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+
+        let mut scanned = Vec::new();
+        let assets = read_project_with_progress(&root, false, |directory| {
+            scanned.push(directory.to_path_buf());
+        })
+        .unwrap();
+        let result = fs::remove_dir_all(&root);
+
+        assert_eq!(assets.len(), 1);
+        assert!(scanned.iter().any(|path| path.ends_with("Assets/Nested")));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn scans_depth_first_with_monotonic_hierarchical_progress() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "unity-package-dfs-progress-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("Assets/A/Deep")).unwrap();
+        fs::create_dir_all(root.join("Assets/B")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Assets/A/Deep/First.txt"), "first\n").unwrap();
+        fs::write(
+            root.join("Assets/A/Deep/First.txt.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n",
+        )
+        .unwrap();
+        fs::write(root.join("Assets/B/Second.txt"), "second\n").unwrap();
+        fs::write(
+            root.join("Assets/B/Second.txt.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n",
+        )
+        .unwrap();
+
+        let mut progress = Vec::new();
+        let assets =
+            read_project_with_scan_progress(&root, false, |event| progress.push(event)).unwrap();
+        let result = fs::remove_dir_all(&root);
+
+        assert_eq!(assets[0].path, "Assets/A/Deep/First.txt");
+        assert_eq!(assets[1].path, "Assets/B/Second.txt");
+        assert!(
+            progress
+                .windows(2)
+                .all(|pair| pair[0].position <= pair[1].position)
+        );
+        assert_eq!(
+            progress.last().unwrap().position,
+            PROJECT_SCAN_PROGRESS_TOTAL
+        );
+        let first_b = progress
+            .iter()
+            .position(|event| event.path.ends_with("Assets/B"))
+            .unwrap();
+        let last_deep = progress
+            .iter()
+            .rposition(|event| event.path.ends_with("Assets/A/Deep"))
+            .unwrap();
+        assert!(last_deep < first_b);
+        assert!(progress.iter().any(|event| {
+            event.path.ends_with("Assets")
+                && event.depth == 0
+                && event.completed == 0
+                && event.total == 2
+        }));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn parses_guid_and_folder_kind_in_one_pass() {
+        let metadata =
+            b"fileFormatVersion: 2\nguid: abcdef0123456789abcdef0123456789\nfolderAsset: yes\n";
+        let (guid, kind) = read_project_metadata(metadata).unwrap();
+        assert_eq!(guid.to_string(), "abcdef0123456789abcdef0123456789");
+        assert_eq!(kind, AssetKind::Directory);
+    }
+
+    #[test]
+    fn preserves_orphan_metadata_filtering() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "unity-package-orphan-progress-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Orphan.txt.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\n",
+        )
+        .unwrap();
+
+        let without_orphans = read_project(&root, false).unwrap();
+        let with_orphans = read_project(&root, true).unwrap();
+        let result = fs::remove_dir_all(&root);
+
+        assert!(without_orphans.is_empty());
+        assert_eq!(with_orphans.len(), 1);
+        assert_eq!(with_orphans[0].path, "Assets/Orphan.txt");
+        assert!(result.is_ok());
     }
 }

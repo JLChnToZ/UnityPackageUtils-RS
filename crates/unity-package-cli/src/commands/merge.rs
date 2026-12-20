@@ -4,13 +4,14 @@ use std::path::Path;
 use std::process::Command;
 
 use unity_package_merge::{
-    ConflictResolver, MergeChoice, MergeOptions, MergePolicy, merge_with_policy,
-    merge_with_resolver,
+    ConflictResolver, MergeChoice, MergeOptions, MergePolicy, MergeProgress,
+    merge_with_policy_progress, merge_with_resolver_and_progress,
 };
 
 use crate::commands::{CommandError, MergeArgs};
+use crate::progress::Progress;
 
-pub fn run(args: MergeArgs) -> Result<(), CommandError> {
+pub fn run(args: MergeArgs, progress: &Progress) -> Result<(), CommandError> {
     if args.keep_local && args.keep_upstream {
         return Err(CommandError::InvalidArguments(
             "--keep-local and --keep-upstream cannot be used together".to_owned(),
@@ -30,20 +31,25 @@ pub fn run(args: MergeArgs) -> Result<(), CommandError> {
     };
     let summary =
         if policy == MergePolicy::Ask && io::stdin().is_terminal() && io::stdout().is_terminal() {
-            let mut resolver = InteractiveResolver::default();
-            merge_with_resolver(
+            let mut resolver = InteractiveResolver {
+                progress,
+                choose_all: MergeChoice::None,
+            };
+            merge_with_resolver_and_progress(
                 &args.old_package,
                 &args.new_package,
                 &args.destination,
                 options,
                 &mut resolver,
+                |event| report_progress(progress, event),
             )?
         } else {
-            merge_with_policy(
+            merge_with_policy_progress(
                 &args.old_package,
                 &args.new_package,
                 &args.destination,
                 options,
+                |event| report_progress(progress, event),
             )?
         };
     for message in summary.messages {
@@ -61,73 +67,99 @@ pub fn run(args: MergeArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
-#[derive(Default)]
-struct InteractiveResolver {
+struct InteractiveResolver<'a> {
+    progress: &'a Progress,
     choose_all: MergeChoice,
 }
 
-impl ConflictResolver for InteractiveResolver {
+impl ConflictResolver for InteractiveResolver<'_> {
     fn resolve(&mut self, description: &str, editable_path: Option<&Path>) -> MergeChoice {
         if self.choose_all != MergeChoice::None {
             return self.choose_all;
         }
-        eprintln!("Conflict: {description}");
-        eprint!(
-            "Choose (L = Local, U = Upstream, Shift+L/U = all, {}Q = abort): ",
-            if editable_path.is_some() {
-                "E = edit, "
-            } else {
-                ""
-            }
-        );
-        let _ = io::stderr().flush();
-        loop {
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
-                return MergeChoice::Abort;
-            }
-            let normalized = answer.trim();
-            match normalized {
-                "L" => {
-                    self.choose_all = MergeChoice::Local;
-                    return MergeChoice::Local;
+        self.progress.suspend(|| {
+            eprintln!("Conflict: {description}");
+            eprint!(
+                "Choose (L = Local, U = Upstream, Shift+L/U = all, {}Q = abort): ",
+                if editable_path.is_some() {
+                    "E = edit, "
+                } else {
+                    ""
                 }
-                "U" => {
-                    self.choose_all = MergeChoice::Upstream;
-                    return MergeChoice::Upstream;
-                }
-                "l" => return MergeChoice::Local,
-                "u" => return MergeChoice::Upstream,
-                "q" | "Q" | "\u{1b}" => {
-                    self.choose_all = MergeChoice::Abort;
+            );
+            let _ = io::stderr().flush();
+            loop {
+                let mut answer = String::new();
+                if io::stdin().read_line(&mut answer).is_err() {
                     return MergeChoice::Abort;
                 }
-                "e" | "E" => {
-                    let Some(path) = editable_path else {
-                        continue;
-                    };
-                    match open_editor(path) {
-                        Ok(()) => {
-                            eprintln!(
-                                "Opened: {}. Save and close it, then press Enter to continue.",
-                                path.display()
-                            );
-                            let mut input = String::new();
-                            if io::stdin().read_line(&mut input).is_err() {
-                                return MergeChoice::Abort;
+                let normalized = answer.trim();
+                match normalized {
+                    "L" => {
+                        self.choose_all = MergeChoice::Local;
+                        return MergeChoice::Local;
+                    }
+                    "U" => {
+                        self.choose_all = MergeChoice::Upstream;
+                        return MergeChoice::Upstream;
+                    }
+                    "l" => return MergeChoice::Local,
+                    "u" => return MergeChoice::Upstream,
+                    "q" | "Q" | "\u{1b}" => {
+                        self.choose_all = MergeChoice::Abort;
+                        return MergeChoice::Abort;
+                    }
+                    "e" | "E" => {
+                        let Some(path) = editable_path else {
+                            continue;
+                        };
+                        match open_editor(path) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "Opened: {}. Save and close it, then press Enter to continue.",
+                                    path.display()
+                                );
+                                let mut input = String::new();
+                                if io::stdin().read_line(&mut input).is_err() {
+                                    return MergeChoice::Abort;
+                                }
+                                return MergeChoice::Edit;
                             }
-                            return MergeChoice::Edit;
-                        }
-                        Err(error) => {
-                            eprintln!("Failed to open conflict file in an editor: {error}");
-                            eprint!("Choose another action: ");
-                            let _ = io::stderr().flush();
+                            Err(error) => {
+                                eprintln!("Failed to open conflict file in an editor: {error}");
+                                eprint!("Choose another action: ");
+                                let _ = io::stderr().flush();
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+        })
+    }
+}
+
+fn report_progress(progress: &Progress, event: MergeProgress) {
+    match event {
+        MergeProgress::ReadingOldPackage => progress.phase("Reading old package"),
+        MergeProgress::ReadingNewPackage => progress.phase("Reading new package"),
+        MergeProgress::ReadingDestination => progress.phase("Reading destination project"),
+        MergeProgress::ScanningDestination(scan) => progress.scan_project(&scan),
+        MergeProgress::Planning { completed, total } => {
+            if completed == 0 {
+                progress.begin("Planning merge", total);
+            } else {
+                progress.set_position(completed);
             }
         }
+        MergeProgress::Committing { completed, total } => {
+            if completed == 0 {
+                progress.begin("Applying merge", total);
+            } else {
+                progress.set_position(completed);
+            }
+        }
+        MergeProgress::ConflictDetected => progress.finish_and_clear(),
     }
 }
 

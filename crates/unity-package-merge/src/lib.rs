@@ -11,7 +11,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use thiserror::Error;
-use unity_package_core::Guid;
+use unity_package_core::{Guid, ProjectScanProgress};
 
 pub use conflict::{ConflictResolver, MergeChoice, MergePolicy};
 pub use text::{TextConflict, TextMergeResult};
@@ -31,6 +31,17 @@ pub struct MergeOptions {
 pub struct MergeSummary {
     pub destination_operations: usize,
     pub messages: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MergeProgress {
+    ReadingOldPackage,
+    ReadingNewPackage,
+    ReadingDestination,
+    ScanningDestination(ProjectScanProgress),
+    Planning { completed: usize, total: usize },
+    Committing { completed: usize, total: usize },
+    ConflictDetected,
 }
 
 #[derive(Debug, Error)]
@@ -70,12 +81,31 @@ pub fn merge_with_policy(
     options: MergeOptions,
 ) -> Result<MergeSummary, MergeError> {
     let mut resolver = PolicyResolver::new(options.policy);
-    merge_with_resolver(
+    merge_with_resolver_and_progress(
         old_package,
         new_package,
         destination,
         options,
         &mut resolver,
+        |_| {},
+    )
+}
+
+pub fn merge_with_policy_progress(
+    old_package: &Path,
+    new_package: &Path,
+    destination: &Path,
+    options: MergeOptions,
+    progress: impl FnMut(MergeProgress),
+) -> Result<MergeSummary, MergeError> {
+    let mut resolver = PolicyResolver::new(options.policy);
+    merge_with_resolver_and_progress(
+        old_package,
+        new_package,
+        destination,
+        options,
+        &mut resolver,
+        progress,
     )
 }
 
@@ -85,6 +115,24 @@ pub fn merge_with_resolver(
     destination: &Path,
     options: MergeOptions,
     resolver: &mut dyn ConflictResolver,
+) -> Result<MergeSummary, MergeError> {
+    merge_with_resolver_and_progress(
+        old_package,
+        new_package,
+        destination,
+        options,
+        resolver,
+        |_| {},
+    )
+}
+
+pub fn merge_with_resolver_and_progress(
+    old_package: &Path,
+    new_package: &Path,
+    destination: &Path,
+    options: MergeOptions,
+    resolver: &mut dyn ConflictResolver,
+    mut progress: impl FnMut(MergeProgress),
 ) -> Result<MergeSummary, MergeError> {
     if !old_package.is_file() {
         return Err(MergeError::InvalidArguments(format!(
@@ -116,34 +164,56 @@ pub fn merge_with_resolver(
         .map(yaml::UnityYamlMergeRunner::new)
         .transpose()?;
     let session = TempDir::with_prefix("unity-package-merge-")?;
+    progress(MergeProgress::ReadingOldPackage);
     let old = Inventory::from_package(old_package)?;
+    progress(MergeProgress::ReadingNewPackage);
     let new = Inventory::from_package(new_package)?;
-    let local = Inventory::from_project(&destination)?;
+    progress(MergeProgress::ReadingDestination);
+    let local = Inventory::from_project_with_progress(&destination, |scan| {
+        progress(MergeProgress::ScanningDestination(scan));
+    })?;
     let mut plan = CommitPlan::new();
     let mut summary = MergeSummary::default();
-    let mut processed = HashSet::<Guid>::new();
+    let guids = [&old, &new, &local]
+        .into_iter()
+        .flat_map(Inventory::guids)
+        .copied()
+        .collect::<HashSet<_>>();
+    let total = guids.len();
+    progress(MergeProgress::Planning {
+        completed: 0,
+        total,
+    });
 
-    for inventory in [&old, &new, &local] {
-        for guid in inventory.guids() {
-            if processed.insert(*guid) {
-                plan_asset(
-                    *guid,
-                    old.get(*guid),
-                    new.get(*guid),
-                    local.get(*guid),
-                    &local,
-                    yaml.as_ref(),
-                    resolver,
-                    session.path(),
-                    &mut plan,
-                    &mut summary,
-                )?;
-            }
-        }
+    for (completed, guid) in guids.into_iter().enumerate() {
+        plan_asset(
+            guid,
+            old.get(guid),
+            new.get(guid),
+            local.get(guid),
+            &local,
+            yaml.as_ref(),
+            resolver,
+            session.path(),
+            &mut plan,
+            &mut summary,
+            &mut progress,
+        )?;
+        progress(MergeProgress::Planning {
+            completed: completed + 1,
+            total,
+        });
     }
     summary.destination_operations = plan.len();
     if !options.dry_run {
-        plan.commit(&destination, session.path())?;
+        let total = plan.len();
+        progress(MergeProgress::Committing {
+            completed: 0,
+            total,
+        });
+        plan.commit_with_progress(&destination, session.path(), &mut |completed| {
+            progress(MergeProgress::Committing { completed, total });
+        })?;
     }
     Ok(summary)
 }
@@ -160,6 +230,7 @@ fn plan_asset(
     session: &Path,
     plan: &mut CommitPlan,
     summary: &mut MergeSummary,
+    progress: &mut dyn FnMut(MergeProgress),
 ) -> Result<(), MergeError> {
     let identity = format!(
         "{guid} ({})",
@@ -303,6 +374,7 @@ fn plan_asset(
             yaml,
             resolver,
             session,
+            progress,
         )?
     };
     let merged_meta = merge_content(
@@ -314,6 +386,7 @@ fn plan_asset(
         yaml,
         resolver,
         session,
+        progress,
     )?
     .expect("metadata always has an upstream side");
     if let Some(local_asset) = local
@@ -375,6 +448,7 @@ fn merge_content(
     yaml: Option<&yaml::UnityYamlMergeRunner>,
     resolver: &mut dyn ConflictResolver,
     session: &Path,
+    progress: &mut dyn FnMut(MergeProgress),
 ) -> Result<Option<Vec<u8>>, MergeError> {
     let Some(local) = local else {
         return Ok(Some(upstream.to_vec()));
@@ -417,6 +491,7 @@ fn merge_content(
         ));
         fs::write(&conflict_path, &result.output)?;
         loop {
+            progress(MergeProgress::ConflictDetected);
             report_text_conflicts(description, &result);
             match resolve_editable(
                 resolver,
@@ -773,6 +848,45 @@ mod tests {
         )
         .unwrap();
         assert!(!destination.join("Assets/Thing.txt").exists());
+    }
+
+    #[test]
+    fn reports_loading_planning_and_commit_progress() {
+        let fixture = Fixture::new();
+        let old = asset_map(&[("Assets/Thing.txt", THING, "old\n")]);
+        let new = asset_map(&[("Assets/Thing.txt", THING, "new\n")]);
+        let old_package = fixture.package("progress-old", &old);
+        let new_package = fixture.package("progress-new", &new);
+        let destination = fixture.project("progress-destination", &old);
+        let mut events = Vec::new();
+
+        merge_with_policy_progress(
+            &old_package,
+            &new_package,
+            &destination,
+            MergeOptions {
+                dry_run: false,
+                policy: MergePolicy::KeepUpstream,
+                unity_yaml_merge: None,
+            },
+            |event| events.push(event),
+        )
+        .unwrap();
+
+        assert_eq!(events[0], MergeProgress::ReadingOldPackage);
+        assert_eq!(events[1], MergeProgress::ReadingNewPackage);
+        assert_eq!(events[2], MergeProgress::ReadingDestination);
+        assert!(events.contains(&MergeProgress::Planning {
+            completed: 0,
+            total: 1,
+        }));
+        assert!(events.contains(&MergeProgress::Planning {
+            completed: 1,
+            total: 1,
+        }));
+        assert!(events.iter().any(
+            |event| matches!(event, MergeProgress::Committing { completed, total } if completed == total && *total > 0)
+        ));
     }
 
     fn merge(

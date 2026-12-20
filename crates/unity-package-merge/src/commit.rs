@@ -108,8 +108,26 @@ impl CommitPlan {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn commit(&self, root: &Path, session: &Path) -> Result<(), MergeError> {
         self.commit_with_hook(root, session, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn commit_with_progress(
+        &self,
+        root: &Path,
+        session: &Path,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<(), MergeError> {
+        let mut before_apply = |index| {
+            progress(index);
+            Ok(())
+        };
+        let result = self.commit_with_hook(root, session, &mut before_apply);
+        if result.is_ok() {
+            progress(self.operations.len());
+        }
+        result
     }
 
     fn commit_with_hook(

@@ -134,6 +134,16 @@ pub fn write_package_with_icon<W: Write>(
     compression_level: u32,
     icon: Option<&[u8]>,
 ) -> Result<(), PackageError> {
+    write_package_with_icon_progress(writer, assets, compression_level, icon, || {})
+}
+
+pub fn write_package_with_icon_progress<W: Write>(
+    writer: W,
+    assets: &[PackageAsset],
+    compression_level: u32,
+    icon: Option<&[u8]>,
+    mut on_asset_written: impl FnMut(),
+) -> Result<(), PackageError> {
     if compression_level > 9 {
         return Err(PackageError::InvalidAsset);
     }
@@ -155,6 +165,7 @@ pub fn write_package_with_icon<W: Write>(
             format!("{}/asset.meta", asset.guid),
             &asset.meta,
         )?;
+        on_asset_written();
     }
     if let Some(icon) = icon {
         append_member(&mut builder, ".icon.png".to_owned(), icon)?;
@@ -228,6 +239,20 @@ mod tests {
         let mut bytes = Vec::new();
         write_package(&mut bytes, &assets, 5).unwrap();
         assert_eq!(read_package(Cursor::new(bytes), true).unwrap(), assets);
+    }
+
+    #[test]
+    fn reports_each_written_asset() {
+        let assets = vec![PackageAsset {
+            guid: "55555555555555555555555555555555".parse().unwrap(),
+            path: "Assets/Example.txt".to_owned(),
+            meta: b"fileFormatVersion: 2\nguid: 55555555555555555555555555555555\n".to_vec(),
+            content: Some(b"contents\n".to_vec()),
+            kind: AssetKind::File,
+        }];
+        let mut reported = 0;
+        write_package_with_icon_progress(Vec::new(), &assets, 5, None, || reported += 1).unwrap();
+        assert_eq!(reported, assets.len());
     }
 
     #[test]

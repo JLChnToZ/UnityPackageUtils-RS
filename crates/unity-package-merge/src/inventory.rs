@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use unity_package_core::{AssetKind, Guid, read_package_file, read_project};
+use unity_package_core::{
+    AssetKind, Guid, ProjectScanProgress, read_package_file, read_project_with_scan_progress,
+};
 
 use crate::MergeError;
 
@@ -68,12 +70,20 @@ impl Inventory {
         Ok(inventory)
     }
 
+    #[allow(dead_code)]
     pub fn from_project(root: &Path) -> Result<Self, MergeError> {
+        Self::from_project_with_progress(root, |_| {})
+    }
+
+    pub fn from_project_with_progress(
+        root: &Path,
+        on_progress: impl FnMut(ProjectScanProgress),
+    ) -> Result<Self, MergeError> {
         let mut inventory = Self {
             by_guid: HashMap::new(),
             by_path: HashMap::new(),
         };
-        for asset in read_project(root, false)? {
+        for asset in read_project_with_scan_progress(root, false, on_progress)? {
             inventory.add(InventoryAsset {
                 guid: asset.guid,
                 path: asset.path,
