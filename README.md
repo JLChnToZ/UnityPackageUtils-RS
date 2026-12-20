@@ -34,10 +34,12 @@ standard libraries. The release profile favors executable size, potentially at
 the cost of compile time or runtime performance.
 
 Release archives contain a combined `LICENSE` whose first section is this
-project's MIT license, followed by the licenses and copyright notices of all
-locked runtime dependencies. The release workflow generates those notices from
-Cargo's locked dependency metadata and the legal files distributed with each
-resolved crate.
+project's MIT license, followed by the licenses and copyright notices of the
+target-linked runtime dependencies for that archive. The release workflow
+generates those notices from Cargo's locked, target-filtered dependency metadata
+and the legal files distributed with each resolved crate. Proc-macro and build
+dependencies are excluded because they are not linked into the executable, and
+identical legal texts are grouped and included only once.
 
 ## Commands
 

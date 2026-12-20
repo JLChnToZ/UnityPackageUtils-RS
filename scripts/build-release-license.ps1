@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string] $OutputPath = 'release-license/LICENSE'
+    [string] $OutputPath = 'release-license/LICENSE',
+    [string] $Target
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,10 +13,28 @@ if (-not [System.IO.Path]::IsPathRooted($OutputPath)) {
 $manifestPath = Join-Path $root 'crates/unity-package-cli/Cargo.toml'
 $sourceLicensePath = Join-Path $root 'LICENSE'
 
-$metadataOutput = & cargo metadata `
-    --locked `
-    --format-version 1 `
-    --manifest-path $manifestPath
+$metadataArguments = @(
+    'metadata'
+    '--locked'
+    '--format-version'
+    '1'
+    '--manifest-path'
+    $manifestPath
+)
+if (-not $Target) {
+    $rustcVersion = & rustc -vV
+    if ($LASTEXITCODE -ne 0) {
+        throw "Rust host discovery failed with exit code $LASTEXITCODE."
+    }
+    $Target = ($rustcVersion | Where-Object { $_ -like 'host: *' } |
+        Select-Object -First 1) -replace '^host:\s*', ''
+    if (-not $Target) {
+        throw 'Unable to determine the Rust host target.'
+    }
+}
+$metadataArguments += @('--filter-platform', $Target)
+
+$metadataOutput = & cargo @metadataArguments
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo metadata generation failed with exit code $LASTEXITCODE."
 }
@@ -56,7 +75,23 @@ while ($pendingPackageIds.Count -gt 0) {
             Where-Object { $_.kind -eq $null -or $_.kind -eq 'normal' } |
             Select-Object -First 1
         if ($null -ne $isNormalDependency) {
-            $pendingPackageIds.Enqueue([string] $dependency.pkg)
+            $dependencyPackage = $packagesById[$dependency.pkg]
+            $isProcMacroOnly = @(
+                $dependencyPackage.targets |
+                    Where-Object { $_.kind -contains 'proc-macro' }
+            ).Count -gt 0 -and @(
+                $dependencyPackage.targets |
+                    Where-Object {
+                        $_.kind -contains 'lib' -or
+                        $_.kind -contains 'rlib' -or
+                        $_.kind -contains 'dylib' -or
+                        $_.kind -contains 'cdylib' -or
+                        $_.kind -contains 'staticlib'
+                    }
+            ).Count -eq 0
+            if (-not $isProcMacroOnly) {
+                $pendingPackageIds.Enqueue([string] $dependency.pkg)
+            }
         }
     }
 }
@@ -68,11 +103,13 @@ $runtimePackages = @(
         Sort-Object name, version, id
 )
 if ($runtimePackages.Count -eq 0) {
-    throw 'No registry-backed runtime dependencies were found.'
+    throw "No registry-backed runtime dependencies were found for $Target."
 }
 
-$thirdPartySections = foreach ($package in $runtimePackages) {
+$legalNoticeGroups = @{}
+foreach ($package in $runtimePackages) {
     $packageRoot = Split-Path -Parent $package.manifest_path
+    $declaredLicensePath = $null
     $legalFiles = @(
         Get-ChildItem -LiteralPath $packageRoot -Recurse -File |
             Where-Object {
@@ -95,6 +132,7 @@ $thirdPartySections = foreach ($package in $runtimePackages) {
     $licenseTexts = @(
         $legalFiles |
             Where-Object {
+                ($declaredLicensePath -and $_.FullName -eq $declaredLicensePath) -or
                 $_.Name -match '^(LICEN[CS]E|COPYING|AUTHORS?)([.\-_].*)?$'
             }
     )
@@ -102,52 +140,70 @@ $thirdPartySections = foreach ($package in $runtimePackages) {
         throw "$($package.name) $($package.version) has no discoverable license text."
     }
 
-    $fileSections = foreach ($legalFile in $legalFiles) {
+    foreach ($legalFile in $legalFiles) {
         $relativePath = [System.IO.Path]::GetRelativePath($packageRoot, $legalFile.FullName)
-        $contents = (Get-Content $legalFile.FullName -Raw).TrimEnd()
+        $contents = (Get-Content $legalFile.FullName -Raw) `
+            -replace "`r`n", "`n" `
+            -replace "`r", "`n"
+        $contents = $contents.TrimEnd()
         if ([string]::IsNullOrWhiteSpace($contents)) {
             throw "$($package.name) $($package.version) has an empty legal notice at $relativePath."
         }
-        @(
-            $relativePath
-            ('-' * $relativePath.Length)
-            $contents
-            ''
-        ) -join [Environment]::NewLine
+        if (-not $legalNoticeGroups.ContainsKey($contents)) {
+            $legalNoticeGroups[$contents] = [System.Collections.Generic.List[string]]::new()
+        }
+        $legalNoticeGroups[$contents].Add(
+            "- $($package.name) $($package.version): $relativePath"
+        )
     }
-
-    $licenseExpression = if ($package.license) { $package.license } else { 'unspecified' }
-    $packageHeading = "$($package.name) $($package.version)"
-    @(
-        $packageHeading
-        ('=' * $packageHeading.Length)
-        "License expression: $licenseExpression"
-        ''
-        ($fileSections -join [Environment]::NewLine)
-    ) -join [Environment]::NewLine
 }
+
+$noticeSections = @(
+    $legalNoticeGroups.GetEnumerator() |
+        Sort-Object { $_.Value[0] } |
+        ForEach-Object -Begin { $noticeIndex = 0 } -Process {
+            $noticeIndex++
+            $noticeHeading = "Notice $noticeIndex"
+            @(
+                $noticeHeading
+                ('=' * $noticeHeading.Length)
+                'Used by:'
+                ($_.Value | Sort-Object -Unique)
+                ''
+                $_.Key
+                ''
+            ) -join [Environment]::NewLine
+        }
+)
+
+$licenseExpressions = @(
+    $runtimePackages |
+        ForEach-Object {
+            $licenseExpression = if ($_.license) { $_.license } else { 'unspecified' }
+            "- $($_.name) $($_.version): $licenseExpression"
+        }
+)
 
 $thirdPartyNotices = @(
     'THIRD-PARTY DEPENDENCY NOTICES'
     '============================='
     ''
-    'This section contains every normal dependency reachable from the released'
-    'unity-package-cli binary, along with all license, copyright, notice, and patent'
-    'files distributed with each resolved crate.'
+    "Target: $Target"
+    ''
+    'This section contains the normal, target-linked dependencies of the released'
+    'unity-package-cli binary. Proc-macro and build dependencies are excluded because'
+    'they execute during compilation and are not linked into the executable.'
+    'Identical legal notices distributed with multiple crates or files are included once.'
     ''
     'Components'
     '----------'
+    $licenseExpressions
     ''
-    @(
-        $runtimePackages |
-            ForEach-Object {
-                $licenseExpression = if ($_.license) { $_.license } else { 'unspecified' }
-                "- $($_.name) $($_.version) ($licenseExpression)"
-            }
-    )
+    'License and Copyright Notices'
+    '-----------------------------'
     ''
-    ($thirdPartySections -join [Environment]::NewLine)
-) -join [Environment]::NewLine
+    ($noticeSections -join [Environment]::NewLine)
+)
 
 $sourceLicense = (Get-Content $sourceLicensePath -Raw).TrimEnd()
 $combined = @(
@@ -157,7 +213,7 @@ $combined = @(
     'THIRD-PARTY DEPENDENCIES'
     '================================================================================'
     ''
-    $thirdPartyNotices.TrimEnd()
+    ($thirdPartyNotices -join [Environment]::NewLine).TrimEnd()
     ''
 ) -join [Environment]::NewLine
 
