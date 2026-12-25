@@ -67,8 +67,10 @@ output (for example, `unity-package-util inspect --silent package.unitypackage`)
 ### Shell completion
 
 Generate and load completion scripts with `unity-package-util completions
-<shell>`. Supported shells are `bash`, `elvish`, `fish`, `powershell`, and
-`zsh`. For example:
+[shell]`. When `shell` is omitted, the current shell is auto-detected from the
+environment (`SHELL`, or `powershell` on Windows when `SHELL` is unset).
+Supported shells are `bash`, `elvish`, `fish`, `powershell`, and `zsh`. For
+example:
 
 ```powershell
 unity-package-util completions powershell | Out-String | Invoke-Expression

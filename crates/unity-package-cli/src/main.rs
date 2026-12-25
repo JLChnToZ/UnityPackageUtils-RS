@@ -36,8 +36,9 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct CompletionArgs {
+    /// Shell to generate completions for (auto-detected when omitted)
     #[arg(value_enum)]
-    shell: Shell,
+    shell: Option<Shell>,
 }
 
 fn main() -> ExitCode {
@@ -48,10 +49,8 @@ fn main() -> ExitCode {
         Command::Extract(args) => commands::extract::run(args, &progress),
         Command::Inspect(args) => commands::inspect::run(args, &progress),
         Command::Merge(args) => commands::merge::run(args, &progress),
-        Command::Completions(args) => {
-            generate_completion(args.shell, &mut std::io::stdout().lock());
-            Ok(())
-        }
+        Command::Completions(args) => resolve_completion_shell(args.shell, Shell::from_env())
+            .map(|shell| generate_completion(shell, &mut std::io::stdout().lock())),
     };
     progress.finish_and_clear();
     match result {
@@ -61,6 +60,18 @@ fn main() -> ExitCode {
             ExitCode::from(error.exit_code())
         }
     }
+}
+
+fn resolve_completion_shell(
+    explicit: Option<Shell>,
+    detected: Option<Shell>,
+) -> Result<Shell, commands::CommandError> {
+    explicit.or(detected).ok_or_else(|| {
+        commands::CommandError::InvalidArguments(
+            "could not detect the current shell; specify one explicitly (bash, elvish, fish, powershell, zsh)"
+                .to_owned(),
+        )
+    })
 }
 
 fn generate_completion(shell: Shell, writer: &mut dyn std::io::Write) {
@@ -125,6 +136,35 @@ mod tests {
             args.destination,
             Some(std::path::PathBuf::from("SomeProject"))
         );
+    }
+
+    #[test]
+    fn completion_shell_is_optional() {
+        let cli = Cli::try_parse_from(["unity-package-util", "completions"]).unwrap();
+        let Command::Completions(args) = cli.command else {
+            panic!("expected completions command");
+        };
+        assert_eq!(args.shell, None);
+
+        let cli = Cli::try_parse_from(["unity-package-util", "completions", "bash"]).unwrap();
+        let Command::Completions(args) = cli.command else {
+            panic!("expected completions command");
+        };
+        assert_eq!(args.shell, Some(Shell::Bash));
+    }
+
+    #[test]
+    fn completion_shell_resolution_prefers_explicit_and_errors_when_unknown() {
+        assert_eq!(
+            super::resolve_completion_shell(Some(Shell::Fish), Some(Shell::Zsh)).unwrap(),
+            Shell::Fish
+        );
+        assert_eq!(
+            super::resolve_completion_shell(None, Some(Shell::Zsh)).unwrap(),
+            Shell::Zsh
+        );
+        let error = super::resolve_completion_shell(None, None).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]
