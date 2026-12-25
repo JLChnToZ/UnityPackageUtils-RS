@@ -4,9 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use unity_package_core::{
-    AssetIdentity, AssetKind, DirectoryIdentity, Guid, PackageAsset, PathRelocator,
-    generate_remapped_guid, is_package_cache_path, list_package_file, read_package_file,
-    read_project_with_scan_progress, rewrite_guid_references, safe_destination_path,
+    AssetIdentity, AssetKind, DirectoryIdentity, Guid, PackageAsset, PathRelocator, ProjectError,
+    find_project_root_from, generate_remapped_guid, is_package_cache_path, list_package_file,
+    read_package_file, read_project_with_scan_progress, rewrite_guid_references,
+    safe_destination_path,
 };
 
 use crate::commands::{CommandError, ExtractArgs};
@@ -15,16 +16,11 @@ use crate::policy::{ReplacePolicy, resolve_conflict, select_policy};
 use crate::progress::Progress;
 
 pub fn run(args: ExtractArgs, progress: &Progress) -> Result<(), CommandError> {
-    let output = args.output.clone().or_else(|| {
-        args.packages
-            .first()
-            .and_then(|package| package.parent())
-            .map(Path::to_path_buf)
-            .filter(|path| !path.as_os_str().is_empty())
-    });
-    let Some(output) = output else {
+    let cwd = std::env::current_dir()?;
+    let resolved = resolve_extract_inputs(args.packages, args.output, &cwd)?;
+    let Some(output) = resolved.output else {
         let filters = PathFilters::new(&args.filters)?;
-        for package in args.packages {
+        for package in resolved.packages {
             progress.phase(format!("Reading {}", package.display()));
             let assets = list_package_file(&package)?;
             progress.begin(format!("Listing {}", package.display()), assets.len());
@@ -59,7 +55,7 @@ pub fn run(args: ExtractArgs, progress: &Progress) -> Result<(), CommandError> {
             }
         }
     }
-    for package in args.packages {
+    for package in resolved.packages {
         progress.phase(format!("Reading {}", package.display()));
         let mut assets = read_package_file(&package, false)?;
         let skipped_collisions = prepare_package_assets(
@@ -153,6 +149,79 @@ pub fn run(args: ExtractArgs, progress: &Progress) -> Result<(), CommandError> {
         }
     }
     Ok(())
+}
+
+struct ResolvedExtractArgs {
+    packages: Vec<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+fn resolve_extract_inputs(
+    paths: Vec<PathBuf>,
+    explicit_output: Option<PathBuf>,
+    cwd: &Path,
+) -> Result<ResolvedExtractArgs, CommandError> {
+    let mut packages = Vec::new();
+    let mut directories = Vec::new();
+
+    for path in paths {
+        let candidate = if path.is_absolute() {
+            path.clone()
+        } else {
+            cwd.join(&path)
+        };
+        if candidate.is_dir() {
+            directories.push(path);
+        } else {
+            packages.push(path);
+        }
+    }
+
+    if directories.len() > 1 {
+        let listed = directories
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CommandError::InvalidArguments(format!(
+            "multiple destination directories provided: {listed}"
+        )));
+    }
+
+    if explicit_output.is_some() && !directories.is_empty() {
+        return Err(CommandError::InvalidArguments(format!(
+            "cannot combine --output with destination directory argument: {}",
+            directories[0].display()
+        )));
+    }
+
+    if packages.is_empty() {
+        return Err(CommandError::InvalidArguments(
+            "at least one package file is required".to_owned(),
+        ));
+    }
+
+    let output = match explicit_output.or_else(|| directories.into_iter().next()) {
+        Some(output) => Some(output),
+        None => resolve_default_output(&packages, cwd)?,
+    };
+
+    Ok(ResolvedExtractArgs { packages, output })
+}
+
+fn resolve_default_output(
+    packages: &[PathBuf],
+    cwd: &Path,
+) -> Result<Option<PathBuf>, CommandError> {
+    match find_project_root_from(cwd, &[]) {
+        Ok(root) => Ok(Some(root)),
+        Err(ProjectError::NoCommonRoot) => Ok(packages
+            .first()
+            .and_then(|package| package.parent())
+            .map(Path::to_path_buf)
+            .filter(|path| !path.as_os_str().is_empty())),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -710,6 +779,224 @@ mod tests {
         .unwrap();
 
         assert!(!project.join("Assets/Incoming.mat").exists());
+    }
+
+    #[test]
+    fn default_output_prefers_enclosing_unity_project_over_package_parent() {
+        let root = TempDir::new().unwrap();
+        let project = create_project(root.path(), "Project");
+        let nested = project.join("Assets/Subfolder");
+        fs::create_dir_all(&nested).unwrap();
+        let external_package = root.path().join("Other/example.unitypackage");
+        let bare_package = PathBuf::from("example.unitypackage");
+
+        assert_eq!(
+            resolve_default_output(std::slice::from_ref(&external_package), &project).unwrap(),
+            Some(project.clone())
+        );
+        assert_eq!(
+            resolve_default_output(&[external_package], &nested).unwrap(),
+            Some(project.clone())
+        );
+        assert_eq!(
+            resolve_default_output(&[bare_package], &nested).unwrap(),
+            Some(project)
+        );
+    }
+
+    #[test]
+    fn default_output_falls_back_to_package_parent_or_listing_outside_project() {
+        let root = TempDir::new().unwrap();
+        let outside = root.path().join("Outside");
+        let package_dir = root.path().join("PackagesDir");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&package_dir).unwrap();
+        let package_with_parent = package_dir.join("example.unitypackage");
+        let bare_package = PathBuf::from("example.unitypackage");
+
+        assert_eq!(
+            resolve_default_output(&[package_with_parent], &outside).unwrap(),
+            Some(package_dir)
+        );
+        assert_eq!(
+            resolve_default_output(&[bare_package], &outside).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn positional_directory_is_detected_in_any_position() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        let dest = cwd.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let first = PathBuf::from("first.unitypackage");
+        let second = PathBuf::from("second.unitypackage");
+        let rel_dest = PathBuf::from("dest");
+
+        let at_end = resolve_extract_inputs(
+            vec![first.clone(), second.clone(), rel_dest.clone()],
+            None,
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(at_end.packages, vec![first.clone(), second.clone()]);
+        assert_eq!(at_end.output, Some(rel_dest.clone()));
+
+        let at_start = resolve_extract_inputs(
+            vec![rel_dest.clone(), first.clone(), second.clone()],
+            None,
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(at_start.packages, vec![first.clone(), second.clone()]);
+        assert_eq!(at_start.output, Some(rel_dest.clone()));
+
+        let in_middle = resolve_extract_inputs(
+            vec![first.clone(), rel_dest.clone(), second.clone()],
+            None,
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(in_middle.packages, vec![first, second]);
+        assert_eq!(in_middle.output, Some(rel_dest));
+    }
+
+    #[test]
+    fn positional_directory_overrides_enclosing_unity_project() {
+        let root = TempDir::new().unwrap();
+        let project = create_project(root.path(), "Project");
+        let other = root.path().join("Other");
+        fs::create_dir_all(&other).unwrap();
+        let pkg = root.path().join("example.unitypackage");
+
+        let resolved =
+            resolve_extract_inputs(vec![pkg.clone(), other.clone()], None, &project).unwrap();
+        assert_eq!(resolved.packages, vec![pkg]);
+        assert_eq!(resolved.output, Some(other));
+    }
+
+    #[test]
+    fn multiple_positional_directories_error() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        let dir1 = cwd.join("dir1");
+        let dir2 = cwd.join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        let pkg = PathBuf::from("example.unitypackage");
+
+        let distinct = resolve_extract_inputs(
+            vec![pkg.clone(), PathBuf::from("dir1"), PathBuf::from("dir2")],
+            None,
+            cwd,
+        )
+        .err()
+        .expect("expected error for multiple directories");
+        assert!(matches!(distinct, CommandError::InvalidArguments(_)));
+        assert_eq!(distinct.exit_code(), 2);
+
+        let duplicate = resolve_extract_inputs(
+            vec![pkg, PathBuf::from("dir1"), PathBuf::from("./dir1")],
+            None,
+            cwd,
+        )
+        .err()
+        .expect("expected error for duplicate directory arguments");
+        assert!(matches!(duplicate, CommandError::InvalidArguments(_)));
+        assert_eq!(duplicate.exit_code(), 2);
+    }
+
+    #[test]
+    fn positional_directory_conflicts_with_output_flag() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        fs::create_dir_all(cwd.join("dest")).unwrap();
+
+        let error = resolve_extract_inputs(
+            vec![PathBuf::from("example.unitypackage"), PathBuf::from("dest")],
+            Some(PathBuf::from("other")),
+            cwd,
+        )
+        .err()
+        .expect("expected error when combining --output with positional directory");
+        assert!(matches!(error, CommandError::InvalidArguments(_)));
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn directory_only_argument_errors_without_packages() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        fs::create_dir_all(cwd.join("dest")).unwrap();
+
+        let error = resolve_extract_inputs(vec![PathBuf::from("dest")], None, cwd)
+            .err()
+            .expect("expected error when no packages are provided");
+        assert!(matches!(error, CommandError::InvalidArguments(_)));
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn non_existent_output_flag_is_preserved() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        let output = cwd.join("NewDestination");
+        let pkg = PathBuf::from("example.unitypackage");
+
+        let resolved =
+            resolve_extract_inputs(vec![pkg.clone()], Some(output.clone()), cwd).unwrap();
+        assert_eq!(resolved.packages, vec![pkg]);
+        assert_eq!(resolved.output, Some(output));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_directory_is_detected_as_destination() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path();
+        let target = cwd.join("real_dir");
+        let link = cwd.join("link_dir");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let pkg = PathBuf::from("example.unitypackage");
+
+        let resolved = resolve_extract_inputs(vec![pkg.clone(), link.clone()], None, cwd).unwrap();
+        assert_eq!(resolved.packages, vec![pkg]);
+        assert_eq!(resolved.output, Some(link));
+    }
+
+    #[test]
+    fn extracts_into_positional_directory_without_output_flag() {
+        let root = TempDir::new().unwrap();
+        let dest = create_project(root.path(), "Dest");
+        let pkg = package(
+            root.path(),
+            "positional",
+            vec![PackageAsset {
+                guid: FILE.parse().unwrap(),
+                path: "Assets/Hello.txt".to_owned(),
+                meta: format!("fileFormatVersion: 2\nguid: {FILE}\n").into_bytes(),
+                content: Some(b"hello\n".to_vec()),
+                kind: AssetKind::File,
+            }],
+        );
+
+        let args = ExtractArgs {
+            packages: vec![dest.clone(), pkg],
+            output: None,
+            dry_run: false,
+            filters: Vec::new(),
+            replace: false,
+            keep: true,
+            skip_guid_probing: false,
+        };
+        run(args, &Progress::new(true)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dest.join("Assets/Hello.txt")).unwrap(),
+            "hello\n"
+        );
     }
 
     fn extract_args(packages: Vec<PathBuf>, output: PathBuf) -> ExtractArgs {

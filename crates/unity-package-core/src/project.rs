@@ -42,8 +42,12 @@ pub fn is_unity_project(path: &Path) -> bool {
 
 pub fn find_project_root(paths: &[PathBuf]) -> Result<PathBuf, ProjectError> {
     let cwd = std::env::current_dir()?;
+    find_project_root_from(&cwd, paths)
+}
+
+pub fn find_project_root_from(cwd: &Path, paths: &[PathBuf]) -> Result<PathBuf, ProjectError> {
     let starts = if paths.is_empty() {
-        vec![cwd.clone()]
+        vec![cwd.to_path_buf()]
     } else {
         paths
             .iter()
@@ -54,7 +58,7 @@ pub fn find_project_root(paths: &[PathBuf]) -> Result<PathBuf, ProjectError> {
                     cwd.join(path)
                 };
                 if absolute.is_file() {
-                    absolute.parent().unwrap_or(&cwd).to_path_buf()
+                    absolute.parent().unwrap_or(cwd).to_path_buf()
                 } else {
                     absolute
                 }
@@ -481,6 +485,40 @@ mod tests {
         assert!(without_orphans.is_empty());
         assert_eq!(with_orphans.len(), 1);
         assert_eq!(with_orphans[0].path, "Assets/Orphan.txt");
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn finds_enclosing_project_root_from_cwd_or_subdirectory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "unity-package-find-root-{}-{unique}",
+            std::process::id()
+        ));
+        let project = root.join("Project");
+        let nested = project.join("Assets/Nested/Deep");
+        let outside = root.join("Outside");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(project.join("Packages")).unwrap();
+        fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+        fs::write(
+            project.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let from_root = find_project_root_from(&project, &[]);
+        let from_nested = find_project_root_from(&nested, &[]);
+        let from_outside = find_project_root_from(&outside, &[]);
+        let result = fs::remove_dir_all(&root);
+
+        assert_eq!(from_root.unwrap(), project);
+        assert_eq!(from_nested.unwrap(), project);
+        assert!(matches!(from_outside, Err(ProjectError::NoCommonRoot)));
         assert!(result.is_ok());
     }
 }

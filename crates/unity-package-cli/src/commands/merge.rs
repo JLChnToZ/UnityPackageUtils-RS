@@ -1,8 +1,9 @@
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use unity_package_core::find_project_root_from;
 use unity_package_merge::{
     ConflictResolver, MergeChoice, MergeOptions, MergePolicy, MergeProgress,
     merge_with_policy_progress, merge_with_resolver_and_progress,
@@ -24,6 +25,13 @@ pub fn run(args: MergeArgs, progress: &Progress) -> Result<(), CommandError> {
     } else {
         MergePolicy::Ask
     };
+    let destination = match args.destination {
+        Some(destination) => destination,
+        None => {
+            let cwd = env::current_dir()?;
+            resolve_destination(None, &cwd)?
+        }
+    };
     let options = MergeOptions {
         dry_run: args.dry_run,
         policy,
@@ -38,7 +46,7 @@ pub fn run(args: MergeArgs, progress: &Progress) -> Result<(), CommandError> {
             merge_with_resolver_and_progress(
                 &args.old_package,
                 &args.new_package,
-                &args.destination,
+                &destination,
                 options,
                 &mut resolver,
                 |event| report_progress(progress, event),
@@ -47,7 +55,7 @@ pub fn run(args: MergeArgs, progress: &Progress) -> Result<(), CommandError> {
             merge_with_policy_progress(
                 &args.old_package,
                 &args.new_package,
-                &args.destination,
+                &destination,
                 options,
                 |event| report_progress(progress, event),
             )?
@@ -184,4 +192,72 @@ fn open_editor(path: &Path) -> io::Result<()> {
         Command::new("xdg-open").arg(path).status()?;
     }
     Ok(())
+}
+
+fn resolve_destination(explicit: Option<PathBuf>, cwd: &Path) -> Result<PathBuf, CommandError> {
+    match explicit {
+        Some(destination) => Ok(destination),
+        None => Ok(find_project_root_from(cwd, &[])?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+    use unity_package_core::ProjectError;
+
+    use super::*;
+
+    #[test]
+    fn explicit_destination_is_preserved_outside_project() {
+        let root = TempDir::new().unwrap();
+        let outside = root.path().join("Outside");
+        let explicit = root.path().join("Explicit");
+        fs::create_dir_all(&outside).unwrap();
+
+        assert_eq!(
+            resolve_destination(Some(explicit.clone()), &outside).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn omitted_destination_defaults_to_enclosing_unity_project() {
+        let root = TempDir::new().unwrap();
+        let project = create_project(root.path(), "Project");
+        let nested = project.join("Assets/Nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(resolve_destination(None, &project).unwrap(), project);
+        assert_eq!(resolve_destination(None, &nested).unwrap(), project);
+    }
+
+    #[test]
+    fn omitted_destination_errors_outside_unity_project() {
+        let root = TempDir::new().unwrap();
+        let outside = root.path().join("Outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let error = resolve_destination(None, &outside).unwrap_err();
+        assert!(matches!(
+            error,
+            CommandError::Project(ProjectError::NoCommonRoot)
+        ));
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    fn create_project(root: &Path, name: &str) -> PathBuf {
+        let project = root.join(name);
+        fs::create_dir_all(project.join("Assets")).unwrap();
+        fs::create_dir_all(project.join("Packages")).unwrap();
+        fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+        fs::write(
+            project.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.0f1\n",
+        )
+        .unwrap();
+        project
+    }
 }

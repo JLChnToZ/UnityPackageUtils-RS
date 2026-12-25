@@ -46,9 +46,18 @@ identical legal texts are grouped and included only once.
 ```text
 unity-package-util pack [sources...] [--output PATH] [--include-directory-guid]
 unity-package-util inspect package.unitypackage [...]
-unity-package-util extract package.unitypackage [...] --output PATH
+unity-package-util extract package.unitypackage [...] [destination-dir] [--output PATH]
 unity-package-util merge old.unitypackage new.unitypackage [destination-project]
 ```
+
+For `extract`, a single positional argument that resolves to a directory is
+treated as the destination (passing multiple directories or combining one with
+`--output` exits with code `2`). When `--output` / `destination-dir` (for
+`extract`) or `destination-project` (for `merge`) is omitted, the command
+defaults to the Unity project containing the current working directory. Outside
+a Unity project, `extract` falls back to the first package's parent directory
+(or lists package contents if empty), while `merge` exits with an error (exit
+code `2`).
 
 Run `unity-package-util <command> --help` for all options. By default, progress
 spinners and bars are drawn to stderr while the existing command output remains

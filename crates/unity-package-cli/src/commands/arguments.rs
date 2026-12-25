@@ -26,10 +26,10 @@ pub struct PackArgs {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Incompatible destination GUIDs are remapped in the incoming package and their textual references are updated. --keep skips the incoming collision; --replace preserves explicit overwrite behavior. Binary serialized references are not rewritten."
+    after_help = "A single positional argument resolving to a directory is treated as the destination (cannot be combined with --output). Incompatible destination GUIDs are remapped in the incoming package and their textual references are updated. --keep skips the incoming collision; --replace preserves explicit overwrite behavior. Binary serialized references are not rewritten."
 )]
 pub struct ExtractArgs {
-    #[arg(required = true, value_hint = ValueHint::FilePath)]
+    #[arg(required = true, value_name = "PATH", value_hint = ValueHint::AnyPath)]
     pub packages: Vec<PathBuf>,
     #[arg(short, long, value_hint = ValueHint::DirPath)]
     pub output: Option<PathBuf>,
@@ -59,8 +59,8 @@ pub struct MergeArgs {
     pub old_package: PathBuf,
     #[arg(value_hint = ValueHint::FilePath)]
     pub new_package: PathBuf,
-    #[arg(default_value = ".", value_hint = ValueHint::DirPath)]
-    pub destination: PathBuf,
+    #[arg(value_hint = ValueHint::DirPath)]
+    pub destination: Option<PathBuf>,
     #[arg(long, value_hint = ValueHint::FilePath)]
     pub unity_yaml_merge: Option<PathBuf>,
     #[arg(short = 'n', long = "dry-run", visible_alias = "dryrun")]

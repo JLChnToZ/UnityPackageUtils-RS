@@ -16,7 +16,7 @@ pub use package::{
 pub use paths::{PathError, normalize_relative_path, safe_destination_path};
 pub use project::{
     PROJECT_SCAN_PROGRESS_TOTAL, ProjectError, ProjectScanProgress, find_project_root,
-    is_unity_project, read_guid, read_project, read_project_with_progress,
+    find_project_root_from, is_unity_project, read_guid, read_project, read_project_with_progress,
     read_project_with_scan_progress,
 };
 pub use relocation::{DirectoryIdentity, PathRelocator, is_package_cache_path};

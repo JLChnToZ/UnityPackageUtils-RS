@@ -97,6 +97,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_destination_is_optional() {
+        let cli = Cli::try_parse_from([
+            "unity-package-util",
+            "merge",
+            "old.unitypackage",
+            "new.unitypackage",
+        ])
+        .unwrap();
+        let Command::Merge(args) = cli.command else {
+            panic!("expected merge command");
+        };
+        assert_eq!(args.destination, None);
+
+        let cli = Cli::try_parse_from([
+            "unity-package-util",
+            "merge",
+            "old.unitypackage",
+            "new.unitypackage",
+            "SomeProject",
+        ])
+        .unwrap();
+        let Command::Merge(args) = cli.command else {
+            panic!("expected merge command");
+        };
+        assert_eq!(
+            args.destination,
+            Some(std::path::PathBuf::from("SomeProject"))
+        );
+    }
+
+    #[test]
     fn completion_can_generate_powershell_script() {
         let mut output = Vec::new();
         super::generate_completion(Shell::PowerShell, &mut output);
